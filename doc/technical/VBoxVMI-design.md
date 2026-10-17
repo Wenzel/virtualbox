@@ -385,6 +385,12 @@ bounce-buffer path has no guest-linear address to report, so its events carry
 GVA 0. IEM TLB flushes after every SET/CLEAR prevent old direct mappings
 from bypassing these checks.
 
+For a non-Default Memory view, restrictions and Remaps live in a ring-3 table.
+Ring-0 therefore sends every EPT miss in that view to ring-3 IEM without
+reporting a page-access event from its conservative "denied" lookup. If the
+miss interrupted VM-entry event delivery, the VT-x handler asks ring-3 to
+inject that pending event before emulating the faulting instruction.
+
 The reply request validates its flags, action, length and event kind while
 the vCPU remains parked. Emulation runs synchronously on that EMT through
 `IEMExecOne` or `IEMExecOneWithPrefetchedByPC` (the 16 supplied instruction
@@ -405,8 +411,9 @@ An emulated write to an active WRITE handler or any access to an active ALL
 handler is refused before the callback: `PGMPhysWrite` and `PGMPhysRead`
 invoke arbitrary callbacks that can mutate VM/device state, which restoring
 registers and RAM cannot undo if the instruction later fails. Port I/O,
-privileged and interrupt instructions are likewise refused before irreversible
-effects. REP-prefixed instructions are refused because IEM may successfully
+privileged and interrupt instructions other than one-byte int3 are likewise
+refused before irreversible effects; int3 goes through DBGF/VBoxVMI's normal
+breakpoint path. REP-prefixed instructions are refused because IEM may successfully
 complete only one iteration, which would unpark midway through the instruction.
 These refusals return `VERR_NOT_SUPPORTED` with the vCPU parked. Restrictions
 still SET/GET and trap on every RAM page regardless of handler type.

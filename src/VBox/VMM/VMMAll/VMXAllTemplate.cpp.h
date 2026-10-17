@@ -9898,6 +9898,8 @@ HMVMX_EXIT_DECL vmxHCExitEptViolation(PVMCPUCC pVCpu, PVMXTRANSIENT pVmxTransien
             GCPtrVmi = pVmxTransient->uGuestLinearAddr;
         }
         rcStrict = PGMPhysVmiCheckAccess(pVCpu, GCPhys, GCPtrVmi, fVmiAccess);
+        if (rcStrict == VINF_EM_RAW_EMULATE_INSTR && VCPU_2_VMXSTATE(pVCpu).Event.fPending)
+            return VINF_EM_RAW_INJECT_TRPM_EVENT; /* Non-Default view: ring-3 IEM delivers it, then emulates. */
         if (rcStrict != VINF_SUCCESS)
             return rcStrict; /* Reported by VMIR3DebugEvent, a pending event becomes a TRPM trap meanwhile. */
         if (   (fVmiAccess & ~fVmiAllowed)

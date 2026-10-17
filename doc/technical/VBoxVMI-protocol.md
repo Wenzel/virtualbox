@@ -375,7 +375,7 @@ sent in occurrence order. Each vCPU has at most one outstanding event; the
 others continue executing.
 
 - Breakpoint event (kind 1): `GCPhys` is the guest-physical address of the
-  int3, `cbInstr` its instruction length. RIP is at the int3. A reply without
+  one-byte int3, and `cbInstr` is 1. RIP is at the int3. A reply without
   reinjection re-executes from RIP, typically after the client restores the
   original instruction; a reply with reinjection delivers #BP to the guest
   with its return address after the int3. `uReg`, `uOld`, `uNew` are zero.
@@ -445,9 +445,10 @@ IEM cannot run it, `rc` is IEM's failure status (e.g.
 `VERR_IEM_INSTR_NOT_IMPLEMENTED`, -5300), and the vCPU stays Parked with its
 registers and RAM unchanged, so the client can reply again. Device/MMIO
 accesses, writes to RAM with an active WRITE handler, any access to RAM with
-an active ALL handler, port I/O, privileged, interrupt and REP-prefixed
-instructions are refused with `VERR_NOT_SUPPORTED` (-37) before irreversible
-effects; read/fetch accesses to WRITE-handler RAM and all accesses to
+an active ALL handler, port I/O, privileged, interrupt other than one-byte
+int3, and REP-prefixed instructions are refused with `VERR_NOT_SUPPORTED`
+(-37) before irreversible effects; an emulated int3 with the breakpoint
+intercept set reports a breakpoint event. Read/fetch accesses to WRITE-handler RAM and all accesses to
 inactive-handler RAM can be emulated. Physical handler callbacks may change
 device or VM state that the RAM journal cannot restore on later IEM failure;
 they are never bypassed to force a successful reply. REP can otherwise finish

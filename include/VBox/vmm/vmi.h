@@ -345,7 +345,7 @@ typedef struct VMIEVENT
      *  one to step), NIL_RTGCPHYS if RIP is not mapped; of the access for page
      *  access events; zero for CR and MSR writes. */
     uint64_t GCPhys;
-    /** Instruction length of the int3; zero for the other kinds. */
+    /** One for the intercepted one-byte int3; zero for the other kinds. */
     uint32_t cbInstr;
     /** The control register number or MSR index written; the access
      *  attempted (VMI_PAGE_ACCESS_XXX) for page access events; zero for

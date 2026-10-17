@@ -591,14 +591,19 @@ static void vmiR3CleanupSession(PVMIR3 pThis)
         RT_BZERO(pThis->pbHiddenAllocated, pThis->pUVM->pVM->pgm.s.cVmiHiddenPages);
 #ifdef VBOX_VMM_TARGET_X86
     PVM const pVM = pThis->pUVM->pVM;
-    if (pVM->pgm.s.bmVmiViews && VMR3GetStateU(pThis->pUVM) < VMSTATE_POWERING_OFF)
+    if (   (pVM->pgm.s.bmVmiViews || pVM->pgm.s.cVmiRestrictedPages)
+        && VMR3GetStateU(pThis->pUVM) < VMSTATE_POWERING_OFF)
     {
         VMIR3PAGEACCESSSET Req = {
             VMI_MEMORY_VIEW_DEFAULT, NIL_RTGCPHYS, VMI_PAGE_ACCESS_RWX, VINF_SUCCESS
         };
         int rc = VMMR3EmtRendezvous(pVM, VMMEMTRENDEZVOUS_FLAGS_TYPE_ONCE, vmiR3PageAccessSetRendezvous, &Req);
-        pVM->pgm.s.bmVmiViews = 0;
-        if (RT_FAILURE(rc))
+        if (RT_SUCCESS(rc) && pVM->pgm.s.bmVmiViews)
+        {
+            pVM->pgm.s.bmVmiViews = 0;
+            ASMAtomicDecU32(&pVM->dbgf.s.cVmiIntercepts);
+        }
+        else if (RT_FAILURE(rc))
             LogRel(("VMI: Cannot remove the page access restrictions: %Rrc\n", rc));
     }
 #endif
@@ -1519,10 +1524,12 @@ static int vmiR3Emulate(PVMCPU pVCpu, uint32_t uAction, uint8_t const *pbData, u
                                            DISOPTYPE_ALL, pbData, cbData, NULL, NULL, &Dis, &cbInstr);
     else
         rcDis = EMInterpretDisasCurrent(pVCpu, &Dis, &cbInstr);
+    bool const fInt3 = Dis.pCurInstr && Dis.pCurInstr->uOpcode == OP_INT3;
+    uint32_t const fUnsafe = DISOPTYPE_DANGEROUS | DISOPTYPE_PORTIO | DISOPTYPE_PRIVILEGED
+                           | DISOPTYPE_INTERRUPT | DISOPTYPE_INHIBIT_IRQS;
     if (   RT_FAILURE(rcDis)
         || !Dis.pCurInstr
-        || (Dis.pCurInstr->fOpType & (  DISOPTYPE_DANGEROUS | DISOPTYPE_PORTIO | DISOPTYPE_PRIVILEGED
-                                    | DISOPTYPE_INTERRUPT | DISOPTYPE_INHIBIT_IRQS))
+        || ((Dis.pCurInstr->fOpType & fUnsafe) && !fInt3)
         || (Dis.x86.fPrefix & (DISPREFIX_REP | DISPREFIX_REPNE)))
         return VERR_NOT_SUPPORTED;
     PCPUMCTX pCtxSaved = (PCPUMCTX)RTMemTmpAlloc(sizeof(*pCtxSaved));
@@ -1547,7 +1554,8 @@ static int vmiR3Emulate(PVMCPU pVCpu, uint32_t uAction, uint8_t const *pbData, u
     pVCpu->pgm.s.Vmi.fEmulating = false;
     pVCpu->pgm.s.Vmi.cbReadData = 0;
     pVCpu->pgm.s.Vmi.pbReadData = NULL;
-    bool const fCompleted = rcStrict == VINF_SUCCESS || rcStrict == VINF_EM_RESCHEDULE;
+    bool const fCompleted = rcStrict == VINF_SUCCESS || rcStrict == VINF_EM_RESCHEDULE
+                         || (fInt3 && rcStrict == VINF_EM_DBG_BREAKPOINT);
     PGMPhysVmiEndEmulation(pVCpu, fCompleted);
     IEMTlbInvalidateAll(pVCpu);
 
@@ -1557,6 +1565,7 @@ static int vmiR3Emulate(PVMCPU pVCpu, uint32_t uAction, uint8_t const *pbData, u
         int const rcFailure = RT_FAILURE(VBOXSTRICTRC_VAL(rcStrict)) ? VBOXSTRICTRC_VAL(rcStrict) : VERR_EM_INTERPRETER;
         LogRel(("VMI: Cannot emulate the instruction of vCPU %u at %RGv: %Rrc\n",
                 pVCpu->idCpu, CPUMGetGuestFlatPC(pVCpu), rcFailure));
+        pVCpu->dbgf.s.fVmiBpHit = false;
         pVCpu->cpum.GstCtx = *pCtxSaved;
         HMNotifyGuestCtxChanged(pVCpu);
         rc = rcFailure;
@@ -1736,13 +1745,9 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
             Event.GCPhys = NIL_RTGCPHYS;
     }
     if (uKind == VMI_INTERCEPT_BREAKPOINT)
-    {
-        DISSTATE Dis;
-        unsigned cbInstr;
-        rc = EMInterpretDisasCurrent(pVCpu, &Dis, &cbInstr);
-        /* shortcut: assumes the one-byte 0xcc if the int3 can't be decoded again (it just executed). */
-        Event.cbInstr = RT_SUCCESS(rc) ? cbInstr : 1;
-    }
+        /* DBGF leaves RIP at the one-byte int3.  Reading through PGM would see the Default-view
+           instruction when an Active Memory view remaps that page. */
+        Event.cbInstr = 1;
 
     uint32_t const idCpu = pVCpu->idCpu;
     pThis->paCpus[idCpu].uKind = uKind;

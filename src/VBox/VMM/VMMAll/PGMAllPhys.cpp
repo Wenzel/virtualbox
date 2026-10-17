@@ -5821,6 +5821,8 @@ VMM_INT_DECL(RTGCPHYS) PGMPhysVmiGetRemap(PVMCPUCC pVCpu, RTGCPHYS GCPhys)
  * @retval  VINF_EM_DBG_BREAKPOINT if it is to be reported: PGMCPU::Vmi holds
  *          the access for VMIR3DebugEvent, and the instruction must not
  *          execute.
+ * @retval  VINF_EM_RAW_EMULATE_INSTR outside ring-3 in a non-Default view,
+ *          where ring-3 IEM must decide whether the access is restricted.
  * @param   pVCpu       The cross context virtual CPU structure of the calling EMT.
  * @param   GCPhys      The guest-physical address accessed.
  * @param   GCPtr       The guest-linear address accessed, zero if unknown.
@@ -5837,6 +5839,12 @@ VMM_INT_DECL(VBOXSTRICTRC) PGMPhysVmiCheckAccess(PVMCPUCC pVCpu, RTGCPHYS GCPhys
     uint32_t const fDenied = fAccess & ~PGMPhysVmiGetPageAccess(pVCpu, GCPhys);
     if (!fDenied)
         return VINF_SUCCESS;
+#ifndef IN_RING3
+    /* Outside ring-3 a non-Default view reads as fully denied (pgmVmiGetPageAccess): only ring-3
+       IEM knows whether the access is really restricted, report nothing here. */
+    if (pVCpu->pgm.s.Vmi.idView != VMI_MEMORY_VIEW_DEFAULT)
+        return VINF_EM_RAW_EMULATE_INSTR;
+#endif
     pVCpu->pgm.s.Vmi.fHitAccess = fDenied & VMI_PAGE_ACCESS_X ? VMI_PAGE_ACCESS_X
                                 : fDenied & VMI_PAGE_ACCESS_W ? VMI_PAGE_ACCESS_W : VMI_PAGE_ACCESS_R;
     pVCpu->pgm.s.Vmi.GCPhysHit  = GCPhys;
