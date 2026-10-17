@@ -1247,6 +1247,7 @@ VMM_INT_DECL(bool)         PGMPhysVmiEmulReadData(PVMCPUCC pVCpu, void *pvBuf, s
 VMMR3_INT_DECL(bool)       PGMPhysVmiIsEmulationRam(PVMCC pVM, RTGCPHYS GCPhys, uint32_t fAccess);
 VMMR3_INT_DECL(int)        PGMPhysVmiJournalWrite(PVMCPUCC pVCpu, RTGCPHYS GCPhys, size_t cb);
 VMMR3_INT_DECL(void)       PGMPhysVmiEndEmulation(PVMCPUCC pVCpu, bool fCommit);
+VMMR3_INT_DECL(bool)       PGMR3VmiSyncViewMiss(PVMCPU pVCpu);
 #endif
 
 /** Information returned by PGMPhysNemQueryPageInfo. */

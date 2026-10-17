@@ -270,7 +270,10 @@ injects #BP with the return address past the instruction.
 
 On VT-x with monitor trap flag, setting single-step arms DBGF's raw
 single-instruction machinery for that vCPU. HM uses MTF rather than guest
-RFLAGS.TF and does not mask interrupts. EM routes VMI-owned stepped statuses
+RFLAGS.TF and, as Xen does while stepping, injects no external interrupt
+(nor posts one through APIC virtual-interrupt delivery: RVI stays zero) until
+stepping stops, so a step after a breakpoint executes the breakpoint's
+instruction rather than entering an interrupt handler. EM routes VMI-owned stepped statuses
 to the same park. A #BP intercepted during stepping is reported first. AMD-V,
 NEM and VT-x without MTF are refused: their step path could modify guest
 debug state, which this protocol must not do. Clearing single-step stops
@@ -386,8 +389,12 @@ GVA 0. IEM TLB flushes after every SET/CLEAR prevent old direct mappings
 from bypassing these checks.
 
 For a non-Default Memory view, restrictions and Remaps live in a ring-3 table.
-Ring-0 therefore sends every EPT miss in that view to ring-3 IEM without
-reporting a page-access event from its conservative "denied" lookup. If the
+Ring-0 therefore hands every EPT exit in that view to ring-3 without reporting
+a page-access event from its conservative "denied" lookup. Ring-3 syncs the
+view's EPT page table (Remaps and restrictions applied, 4K entries only) when
+the view allows the access, and the vCPU resumes in hardware; a restricted
+access, or a second miss on the page just synced at the same RIP (handlers,
+MMIO), is emulated by IEM, which reports restricted accesses. If the
 miss interrupted VM-entry event delivery, the VT-x handler asks ring-3 to
 inject that pending event before emulating the faulting instruction.
 

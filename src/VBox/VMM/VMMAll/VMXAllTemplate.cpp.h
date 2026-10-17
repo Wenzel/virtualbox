@@ -5062,7 +5062,9 @@ static VBOXSTRICTRC vmxHCEvaluatePendingEvent(PVMCPUCC pVCpu, PVMXVMCSINFO pVmcs
             uint16_t u16GstIntrSts = 0;
             int rc = VMXReadVmcs16(VMX_VMCS16_GUEST_INTR_STATUS, &u16GstIntrSts);
             AssertRC(rc);
-            uint16_t const uIrr = PDMApicGetHighestIrr(pVCpu);
+            /* Like the external interrupt path below: no interrupt while single stepping (VBoxVMI steps
+               as on Xen), the IRR keeps it for the next entry. */
+            uint16_t const uIrr = VCPU_2_VMXSTATE(pVCpu).fSingleInstruction ? 0 : PDMApicGetHighestIrr(pVCpu);
             uint16_t const uIsr = PDMApicGetHighestIsr(pVCpu);
             uint16_t const u16IntrStsNew = (uIsr << 8) | uIrr;
             Log4Func(("HM: Setting interrupt status to %#x u16GstIntrSts=%#x\n", u16IntrStsNew, u16GstIntrSts));

@@ -3820,6 +3820,17 @@ typedef struct PGMCPU
         R3PTRTYPE(uint8_t const *)  pbReadData;
         /** Original RAM bytes of writes made during the current emulation (ring-3 only). */
         R3PTRTYPE(void *)           pvJournal;
+        /** Set by ring-0 when it hands a non-Default view EPT miss to ring-3
+         *  (PGMR3VmiSyncViewMiss), GCPhysViewMiss and fViewMissAccess valid. */
+        bool                        fViewMiss;
+        /** The access of that miss, VMI_PAGE_ACCESS_XXX. */
+        uint8_t                     fViewMissAccess;
+        /** Guest-physical address of that miss. */
+        RTGCPHYS                    GCPhysViewMiss;
+        /** Page ring-3 synced last for a miss, NIL_RTGCPHYS after an emulation. */
+        RTGCPHYS                    GCPhysLastSync;
+        /** RIP of that miss. */
+        uint64_t                    uRipLastSync;
     } Vmi;
 
     /** Lockless RAM range TLB for R3. */

@@ -425,9 +425,15 @@ PGM_BTH_DECL(int, Trap0eHandler)(PVMCPUCC pVCpu, RTGCUINT uErr, PCPUMCTX pCtx, R
 # if PGM_SHW_TYPE == PGM_TYPE_EPT
     /* A non-Default Memory view's Remaps and page-access restrictions live in a ring-3-only
        heap table (ADR: VBoxVMI Memory views); ring-0 cannot sync its EPT entries accurately,
-       so every access while the vCPU is in one goes to ring-3 instead. */
+       so ring-3 syncs them (PGMR3VmiSyncViewMiss). */
     if (pVCpu->pgm.s.Vmi.idView != VMI_MEMORY_VIEW_DEFAULT)
+    {
+        pVCpu->pgm.s.Vmi.fViewMiss       = true;
+        pVCpu->pgm.s.Vmi.fViewMissAccess = uErr & X86_TRAP_PF_ID ? VMI_PAGE_ACCESS_X
+                                         : uErr & X86_TRAP_PF_RW ? VMI_PAGE_ACCESS_W : VMI_PAGE_ACCESS_R;
+        pVCpu->pgm.s.Vmi.GCPhysViewMiss  = (RTGCPHYS)pvFault;
         return VINF_EM_RAW_EMULATE_INSTR;
+    }
 # endif
 
 # if  (   PGM_GST_TYPE == PGM_TYPE_32BIT || PGM_GST_TYPE == PGM_TYPE_REAL || PGM_GST_TYPE == PGM_TYPE_PROT \
@@ -3925,7 +3931,8 @@ static int PGM_BTH_NAME(SyncPT)(PVMCPUCC pVCpu, unsigned iPDSrc, PGSTPD pPDSrc, 
     Assert(!SHW_PDE_IS_P(PdeDst)); /* We're only supposed to call SyncPT on PDE!P and conflicts.*/
 
 #  if defined(PGM_WITH_LARGE_PAGES) && PGM_SHW_TYPE != PGM_TYPE_32BIT && PGM_SHW_TYPE != PGM_TYPE_PAE
-    if (BTH_IS_NP_ACTIVE(pVM))
+    /* A non-Default Memory view needs 4K entries for its Remaps and restrictions. */
+    if (BTH_IS_NP_ACTIVE(pVM) && pShwPde->bVmiView == VMI_MEMORY_VIEW_DEFAULT)
     {
         Assert(!VM_IS_NEM_ENABLED(pVM));
 
@@ -4201,6 +4208,36 @@ PGM_BTH_DECL(int, PrefetchPage)(PVMCPUCC pVCpu, RTGCPTR GCPtrPage)
     AssertCompile(0);
 #endif
 }
+
+#if defined(IN_RING3) && PGM_SHW_TYPE == PGM_TYPE_EPT && PGM_GST_TYPE == PGM_TYPE_PROT && !defined(VBOX_WITH_ONLY_PGM_NEM_MODE)
+/**
+ * Syncs the EPT entry (or whole page table) of a guest-physical page in the
+ * vCPU's active VBoxVMI Memory view, applying the view's Remap and restriction.
+ *
+ * @returns VBox status code.
+ * @param   pVCpu       The cross context virtual CPU structure.
+ * @param   GCPhysPage  The guest-physical page.
+ */
+PGM_BTH_DECL(int, VmiSyncViewPage)(PVMCPUCC pVCpu, RTGCPHYS GCPhysPage)
+{
+    PVMCC pVM = pVCpu->CTX_SUFF(pVM);
+    GSTPDE const PdeSrcDummy = { X86_PDE_P | X86_PDE_US | X86_PDE_RW | X86_PDE_A };
+    RTGCPTR const GCPtrPage = (RTGCPTR)GCPhysPage;
+    PGM_LOCK_VOID(pVM);
+    PEPTPD pPDDst;
+    int rc = pgmShwGetEPTPDPtr(pVCpu, GCPtrPage, NULL, &pPDDst);
+    if (rc == VINF_SUCCESS)
+    {
+        if (!SHW_PDE_IS_P(pPDDst->a[(GCPtrPage >> SHW_PD_SHIFT) & SHW_PD_MASK]))
+            rc = PGM_BTH_NAME(SyncPT)(pVCpu, 0, NULL, GCPtrPage);
+        else
+            rc = PGM_BTH_NAME(SyncPage)(pVCpu, PdeSrcDummy, GCPtrPage, 1, 0);
+    }
+    PGM_UNLOCK(pVM);
+    return rc;
+}
+#endif
+
 
 
 /**

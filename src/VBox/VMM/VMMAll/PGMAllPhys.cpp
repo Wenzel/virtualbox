@@ -5841,9 +5841,14 @@ VMM_INT_DECL(VBOXSTRICTRC) PGMPhysVmiCheckAccess(PVMCPUCC pVCpu, RTGCPHYS GCPhys
         return VINF_SUCCESS;
 #ifndef IN_RING3
     /* Outside ring-3 a non-Default view reads as fully denied (pgmVmiGetPageAccess): only ring-3
-       IEM knows whether the access is really restricted, report nothing here. */
+       knows whether the access is really restricted, report nothing here (PGMR3VmiSyncViewMiss). */
     if (pVCpu->pgm.s.Vmi.idView != VMI_MEMORY_VIEW_DEFAULT)
+    {
+        pVCpu->pgm.s.Vmi.fViewMiss       = true;
+        pVCpu->pgm.s.Vmi.fViewMissAccess = (uint8_t)fAccess;
+        pVCpu->pgm.s.Vmi.GCPhysViewMiss  = GCPhys;
         return VINF_EM_RAW_EMULATE_INSTR;
+    }
 #endif
     pVCpu->pgm.s.Vmi.fHitAccess = fDenied & VMI_PAGE_ACCESS_X ? VMI_PAGE_ACCESS_X
                                 : fDenied & VMI_PAGE_ACCESS_W ? VMI_PAGE_ACCESS_W : VMI_PAGE_ACCESS_R;

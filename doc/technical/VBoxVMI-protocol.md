@@ -381,10 +381,12 @@ others continue executing.
   with its return address after the int3. `uReg`, `uOld`, `uNew` are zero.
 - Single-step event (kind 2): `GCPhys` is the guest-physical address of the
   next instruction (at RIP); `cbInstr` is zero. Steps occur at instruction
-  boundaries including the first instruction of an interrupt or exception
-  handler. Interrupts are not masked; an intercepted int3 encountered while
-  stepping reports the breakpoint before a step. `uReg`, `uOld`, `uNew` are
-  zero.
+  boundaries including the first instruction of an exception handler. As on
+  Xen, no external interrupt is delivered to a stepping vCPU (it stays pending
+  until stepping stops), so a step never lands in an interrupt handler; an
+  event whose delivery was already under way still completes. An intercepted
+  int3 encountered while stepping reports the breakpoint before a step.
+  `uReg`, `uOld`, `uNew` are zero.
 - If RIP is not mapped by the guest's page tables (e.g. a step onto a page
   the guest has not faulted in yet), `GCPhys` is `0xffffffffffffffff`.
 - CR write event (kind 3): `uReg` is 0, 3 or 4; `uOld` is the register's

@@ -6089,7 +6089,8 @@ static VBOXSTRICTRC hmR0VmxPreRunGuest(PVMCPUCC pVCpu, PVMXTRANSIENT pVmxTransie
         AssertRC(rc);
         uint16_t const uIrr = PDMApicGetHighestIrr(pVCpu);
         uint16_t const uIsr = PDMApicGetHighestIsr(pVCpu);
-        uint16_t const u16IntrStsNew = (uIsr << 8) | uIrr;
+        /* No interrupt while single stepping (vmxHCEvaluatePendingEvent); the FF keeps it pending. */
+        uint16_t const u16IntrStsNew = (uIsr << 8) | (pVCpu->hm.s.fSingleInstruction ? 0 : uIrr);
         Log4Func(("HM: Setting interrupt status to %#x u16GstIntrSts=%#x uIrr=%u\n", u16IntrStsNew, u16GstIntrSts, uIrr));
         if (u16GstIntrSts != u16IntrStsNew)
         {
