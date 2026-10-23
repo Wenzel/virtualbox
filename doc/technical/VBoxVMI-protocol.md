@@ -343,6 +343,7 @@ The kinds:
 | 3 | `VMI_INTERCEPT_CR_WRITE` | control register: 0, 3 or 4 |
 | 4 | `VMI_INTERCEPT_MSR_WRITE` | MSR index, any `u32` |
 | 5 | `VMI_INTERCEPT_PAGE_ACCESS` (see Page access restrictions) | 0 |
+| 6 | `VMI_INTERCEPT_CPUID` | 0 |
 
 Each (vCPU, kind, `uReg`) is a separate intercept. Their replies have empty
 bodies. Setting an already-set intercept or clearing an unset intercept
@@ -350,28 +351,31 @@ succeeds. These commands work while running or paused, including before
 replying to that vCPU's event. SET returns `VERR_DBGF_ALREADY_ATTACHED` (-1201)
 if the VirtualBox debugger is attached. CLEAR still works. Both return
 `VERR_INVALID_PARAMETER` (-2) for a wrong body size, a nonzero reserved field
-or a nonzero `uReg` with kinds 1, 2 and 5, `VERR_INVALID_CPU_ID` (-1018) for an
+or a nonzero `uReg` with kinds 1, 2, 5 and 6, `VERR_INVALID_CPU_ID` (-1018) for an
 unknown vCPU, or `VERR_NOT_SUPPORTED` (-37) for an unknown kind, a control
-register other than 0, 3 and 4, or a non-x86 VM. Single-step, CR, MSR and page
-access SET also return -37 unless the VM runs on VT-x (single step: with the
-monitor trap flag; page access: with nested paging); AMD-V and NEM stepping
-would alter guest-visible debug state, and they lack the per-vCPU exit controls
-CR and MSR intercepts need. A vCPU holds at
+register other than 0, 3 and 4, or a non-x86 VM. Single-step, CR, MSR, page
+access and CPUID SET also return -37 unless the VM runs on VT-x (single step:
+monitor trap flag; page access: with nested paging). AMD-V and NEM lack
+the required per-vCPU interception here; their single-step path would also
+alter guest-visible debug state. A vCPU holds at
 most 64 MSR intercepts; SET of another one returns `VERR_OUT_OF_RESOURCES`
 (-80). While any intercept is set, the VirtualBox debugger cannot attach
 (`VERR_DBGF_VMI_INTERCEPTS_ACTIVE`, -1242).
 
-Only the intercepted vCPUs and registers exit: a CR3 intercept turns on
-CR3-load exiting, a CR0 or CR4 intercept makes the vCPU's guest/host mask
-cover every bit of the register (so writes of bits VirtualBox otherwise leaves
-to the guest, such as CR0.WP or CR4.TSD, are reported), and an MSR intercept
-clears the write passthrough of that MSR in the vCPU's MSR bitmap (reads and
-other MSRs do not exit). Clearing restores what VirtualBox itself uses.
+Only the intercepted vCPUs and registers exit for CR and MSR writes: a CR3
+intercept turns on CR3-load exiting, a CR0 or CR4 intercept makes the vCPU's
+guest/host mask cover every bit of the register (so writes of bits VirtualBox
+otherwise leaves to the guest, such as CR0.WP or CR4.TSD, are reported), and
+an MSR intercept clears the write passthrough of that MSR in the vCPU's MSR
+bitmap (reads and other MSRs do not exit). Clearing restores what VirtualBox
+itself uses. CPUID already exits on VT-x; only the vCPU with its CPUID intercept
+set reports an event.
 
 `VMI_MSG_EVENT` is unsolicited from server to client: header `idReq` 0,
-`fFlags` 0, `rc` 0; body `VMIEVENT` is 40 bytes for every kind: `u32 idCpu`
-at 0, `u32 uKind` at 4, `u64 GCPhys` at 8, `u32 cbInstr` at 16, `u32 uReg` at
-20, `u64 uOld` at 24 and `u64 uNew` at 32. Events from different vCPUs are
+`fFlags` 0, `rc` 0; body `VMIEVENT` is 48 bytes for every kind: `u32 idCpu`
+at 0, `u16 idView` at 4, reserved `u16` at 6, `u32 uKind` at 8, reserved
+`u32` at 12, `u64 GCPhys` at 16, `u32 cbInstr` at 24, `u32 uReg` at 28,
+`u64 uOld` at 32 and `u64 uNew` at 40. Events from different vCPUs are
 sent in occurrence order. Each vCPU has at most one outstanding event; the
 others continue executing.
 
@@ -403,6 +407,15 @@ others continue executing.
   access attempted (1 read, 2 write, 4 execute), and the 8 bytes at offset 24
   (`uOld`, C name `GCPtr`) its guest-linear address when the CPU reported one,
   else 0. `cbInstr` and `uNew` are zero.
+- CPUID event (kind 6): `uReg` is the original EAX leaf and `uOld` the
+  original ECX subleaf, while a register read of the Parked vCPU contains
+  VirtualBox's computed CPUID outputs in EAX, EBX, ECX and EDX. RIP remains
+  at CPUID until the reply. `cbInstr` is the instruction length (including
+  prefixes); `GCPhys` and `uNew` are zero. `CONTINUE` advances RIP past
+  the already-executed CPUID if RIP is unchanged. A client that writes a
+  different RIP (such as DRAKVUF's callback) keeps that RIP; CPUID is
+  never executed again on the reply. Register changes by the client are
+  preserved. With single-step enabled the next event follows CPUID.
 
 CR and MSR write events are reported before the write takes effect, with RIP
 at the `MOV CRn` or `WRMSR`. After a reply the instruction executes once,
@@ -475,12 +488,13 @@ runs at once). Errors leave the vCPU Parked:
 - `VERR_INVALID_STATE` (-79): vCPU not Parked, including a second reply;
 - an emulation failure, see above.
 
-Disconnect removes every page access restriction, clears every intercept (CR
-and MSR ones included, restoring the exit controls and MSR bitmap entries
+Disconnect removes every page access restriction, clears every intercept (CR,
+MSR and CPUID ones included, restoring the exit controls and MSR bitmap entries
 VirtualBox itself uses), stops stepping, releases all Parked vCPUs without
 reinjection (a pending CR or MSR write then executes, a page access is retried
-and succeeds), and then releases any client-owned pause. A breakpoint byte the
-client left in guest memory is not removed by the server.
+and succeeds, and a computed CPUID completes), and then releases any client-owned
+pause. A breakpoint byte the client left in guest memory is not removed by the
+server.
 
 ### Page-fault injection
 
@@ -503,8 +517,10 @@ event's intercepted write is not emulated first. Emulation actions and
 breakpoint reinjection on that reply are refused with `VERR_INVALID_PARAMETER`.
 An invalid body length or reserved field returns `VERR_INVALID_PARAMETER`;
 an out-of-range `idCpu` returns `VERR_INVALID_CPU_ID`; a vCPU not Parked or
-one with an existing pending trap returns `VERR_INVALID_STATE`. Failed
-requests leave the vCPU Parked and do not replace an existing trap.
+one with an existing pending trap returns `VERR_INVALID_STATE`. CPUID events
+return `VERR_NOT_SUPPORTED`, since CPUID has already computed its outputs
+before reporting the event. Failed requests leave the vCPU Parked and do not
+replace an existing trap.
 
 
 ## Page access restrictions
@@ -571,4 +587,6 @@ client.
   (`VMI_MSG_PAGE_ACCESS_SET`/`GET`), the page access intercept and event
   (kind 5) on VT-x, and emulation replies: `VMIEVENTREPLY` gains `uAction`
   and `cbData` (16 bytes plus data, the 8-byte form is refused with -2).
-- Version 6: synchronous `VMI_MSG_INJECT_PAGE_FAULT` on a Parked vCPU.
+- Version 6: synchronous `VMI_MSG_INJECT_PAGE_FAULT` on a Parked vCPU;
+  CPUID intercept and event (kind 6), with the original inputs and computed
+  output register snapshot.

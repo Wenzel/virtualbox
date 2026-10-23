@@ -339,6 +339,19 @@ not exit at all.
   in ring-3 (e.g. real mode emulation) and nested-guest (VMX non-root) writes
   are not reported.
 
+## CPUID intercept
+
+VT-x exits on CPUID unconditionally. The per-vCPU `HMCPU::Vmi.fCpuidIntercept`
+routes those exits to the existing parked-event path, except nested-guest
+exits. The EMT records the original EAX leaf and ECX subleaf, executes CPUID
+once with IEM (including VirtualBox's guest CPU features and host-call path),
+and restores only RIP before reporting the event. The Parked register snapshot
+therefore contains the computed outputs at the original instruction address.
+On release, unchanged RIP advances to the RIP computed by IEM; a client's
+changed RIP is preserved, as are any output-register overrides. No second
+CPUID exit or re-execution is needed. Disconnect clears the per-vCPU flag
+before releasing Parked vCPUs.
+
 ## Page access restrictions and emulation replies
 
 Page access SET/GET operates on guest RAM pages only (not MMIO, MMIO2, ROM or

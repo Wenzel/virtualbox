@@ -1090,6 +1090,8 @@ typedef struct HMCPU
     {
         /** CR write intercepts: RT_BIT_32(n) for CRn (n = 0, 3, 4). */
         uint32_t                fCrWrites;
+        /** Report each CPUID exit to VBoxVMI (CPUID exits unconditionally). */
+        bool                    fCpuidIntercept;
         /** Number of entries in aMsrs. */
         uint32_t                cMsrs;
         /** MSR write intercepts, unordered.  An entry stays after its intercept is
@@ -1101,11 +1103,13 @@ typedef struct HMCPU
             /** HM_VMI_MSR_F_XXX. */
             uint32_t            fFlags;
         } aMsrs[VMI_MSR_INTERCEPTS_MAX];
-        /** Set by the VM-exit handler with VINF_EM_DBG_BREAKPOINT: the write event
-         *  for VMIR3, VMI_INTERCEPT_CR_WRITE or VMI_INTERCEPT_MSR_WRITE; zero if none. */
+        /** Set by a VBoxVMI VT-x exit with VINF_EM_DBG_BREAKPOINT: CR write,
+         *  MSR write or CPUID event for VMIR3; zero if none. */
         uint32_t                uHitKind;
         /** The written control register number or MSR index. */
         uint32_t                uHitReg;
+        /** Length of the intercepted CPUID instruction (including prefixes). */
+        uint32_t                cbHitInstr;
         /** Set by VMIR3 when IEM could not execute a reported write. */
         bool                    fSkipHit;
         /** Instruction address and register identifying the write to execute once in VT-x. */

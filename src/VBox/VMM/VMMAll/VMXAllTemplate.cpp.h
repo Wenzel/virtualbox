@@ -8022,6 +8022,15 @@ HMVMX_EXIT_DECL vmxHCExitCpuid(PVMCPUCC pVCpu, PVMXTRANSIENT pVmxTransient)
     vmxHCReadToTransient<HMVMX_READ_EXIT_INSTR_LEN>(pVCpu, pVmxTransient);
     int rc = vmxHCImportGuestState<IEM_CPUMCTX_EXTRN_EXEC_DECODED_NO_MEM_MASK>(pVCpu, pVmcsInfo, __FUNCTION__);
     AssertRCReturn(rc, rc);
+#ifndef IN_NEM_DARWIN
+    if (pVCpu->hm.s.Vmi.fCpuidIntercept && !pVmxTransient->fIsNestedGuest)
+    {
+        pVCpu->hm.s.Vmi.uHitKind = VMI_INTERCEPT_CPUID;
+        pVCpu->hm.s.Vmi.cbHitInstr = pVmxTransient->cbExitInstr;
+        return VINF_EM_DBG_BREAKPOINT;
+    }
+#endif
+
 
     VBOXSTRICTRC rcStrict;
     PCEMEXITREC pExitRec = EMHistoryUpdateFlagsAndTypeAndPC(pVCpu,

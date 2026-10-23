@@ -236,6 +236,10 @@ AssertCompileSize(VMIINJECTPAGEFAULT, 24);
 /** Intercept and event kind: a vCPU access a page access restriction denies,
  *  reported before it takes effect (VT-x only). */
 #define VMI_INTERCEPT_PAGE_ACCESS   UINT32_C(5)
+/** Intercept and event kind: a CPUID instruction (VT-x only). The event
+ *  carries the original EAX leaf in uReg and ECX subleaf in uOld; computed
+ *  outputs are available through VMI_MSG_REGS_READ while the vCPU is parked. */
+#define VMI_INTERCEPT_CPUID         UINT32_C(6)
 /** Maximum number of MSR write intercepts per vCPU. */
 #define VMI_MSR_INTERCEPTS_MAX      64
 /**
@@ -364,17 +368,18 @@ typedef struct VMIEVENT
     uint32_t u32Reserved;
     /** Guest-physical address of the instruction at RIP (the int3, or the next
      *  one to step), NIL_RTGCPHYS if RIP is not mapped; of the access for page
-     *  access events; zero for CR and MSR writes. */
+     *  access events; zero for CR, MSR and CPUID events. */
     uint64_t GCPhys;
-    /** One for the intercepted one-byte int3; zero for the other kinds. */
+    /** Instruction length for breakpoint or CPUID events; zero otherwise. */
     uint32_t cbInstr;
     /** The control register number or MSR index written; the access
-     *  attempted (VMI_PAGE_ACCESS_XXX) for page access events; zero for
-     *  breakpoints and single steps. */
+     *  attempted (VMI_PAGE_ACCESS_XXX) for page access events; original EAX
+     *  leaf for CPUID events; zero for breakpoints and single steps. */
     uint32_t uReg;
     union
     {
-        /** The register's value before the write; zero for breakpoints and single steps. */
+        /** Register value before a write; original ECX subleaf for CPUID;
+         *  zero for breakpoints and single steps. */
         uint64_t uOld;
         /** Page access events: the guest-linear address of the access, zero if unknown. */
         uint64_t GCPtr;

@@ -1002,7 +1002,7 @@ static VBOXSTRICTRC emR3Debug(PVM pVM, PVMCPU pVCpu, VBOXSTRICTRC rc)
 # ifdef VBOX_VMM_TARGET_X86
                 else if (pVCpu->hm.s.Vmi.uHitKind)
                 {
-                    /* A VT-x exit on a VBoxVMI CR or MSR write intercept. */
+                    /* A VT-x exit on a VBoxVMI CR, MSR or CPUID intercept. */
                     uint32_t const uKind = pVCpu->hm.s.Vmi.uHitKind;
                     pVCpu->hm.s.Vmi.uHitKind = 0;
                     rc = VMIR3DebugEvent(pVM, pVCpu, uKind);

@@ -115,6 +115,9 @@ typedef struct VMIR3CPU
     uint32_t    uKind;
     /** Instruction length of the intercepted int3. */
     uint32_t    cbInstr;
+    /** CPUID's original RIP and the RIP after its single IEM execution. */
+    uint64_t    uCpuidRip;
+    uint64_t    uCpuidNextRip;
     /** IEM's status for the instruction an emulation reply ran. */
     int32_t     rcEmulated;
 } VMIR3CPU;
@@ -332,6 +335,7 @@ static DECLCALLBACK(int) vmiR3InterceptOnEmt(PVM pVM, uint32_t uKind, uint32_t u
         case VMI_INTERCEPT_SINGLESTEP: fIsSet = pVCpu->dbgf.s.fVmiSingleStep; break;
         case VMI_INTERCEPT_CR_WRITE:   fIsSet = RT_BOOL(pVCpu->hm.s.Vmi.fCrWrites & RT_BIT_32(uReg)); break;
         case VMI_INTERCEPT_PAGE_ACCESS: fIsSet = pVCpu->pgm.s.Vmi.fIntercept; break;
+        case VMI_INTERCEPT_CPUID:      fIsSet = pVCpu->hm.s.Vmi.fCpuidIntercept; break;
         default:
             while (iMsr < pVCpu->hm.s.Vmi.cMsrs && pVCpu->hm.s.Vmi.aMsrs[iMsr].idMsr != uReg)
                 iMsr++;
@@ -368,6 +372,9 @@ static DECLCALLBACK(int) vmiR3InterceptOnEmt(PVM pVM, uint32_t uKind, uint32_t u
             pVCpu->hm.s.Vmi.fCrWrites ^= RT_BIT_32(uReg);
             /* The CR0 export also decides CR3-load exiting. */
             ASMAtomicUoOrU64(&pVCpu->hm.s.fCtxChanged, HM_CHANGED_GUEST_CR0 | HM_CHANGED_GUEST_CR4);
+            break;
+        case VMI_INTERCEPT_CPUID:
+            pVCpu->hm.s.Vmi.fCpuidIntercept = fSet;
             break;
         case VMI_INTERCEPT_PAGE_ACCESS:
 #ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
@@ -572,6 +579,7 @@ static DECLCALLBACK(int) vmiR3ClearOnEmt(PVM pVM, PVMIR3 pThis)
     for (uint32_t i = 0; i < pVCpu->hm.s.Vmi.cMsrs; i++) /* Clearing keeps the entries, see above. */
         vmiR3InterceptOnEmt(pVM, VMI_INTERCEPT_MSR_WRITE, pVCpu->hm.s.Vmi.aMsrs[i].idMsr, false);
     vmiR3InterceptOnEmt(pVM, VMI_INTERCEPT_PAGE_ACCESS, 0, false);
+    vmiR3InterceptOnEmt(pVM, VMI_INTERCEPT_CPUID, 0, false);
     if (pVCpu->pgm.s.Vmi.idView != VMI_MEMORY_VIEW_DEFAULT)
         pgmVmiSwitchEptView(pVCpu, VMI_MEMORY_VIEW_DEFAULT, false);
     pVCpu->hm.s.Vmi.fSkipHit = false;
@@ -1728,6 +1736,28 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
     Event.idCpu = pVCpu->idCpu;
     Event.idView = pVCpu->pgm.s.Vmi.idView;
     Event.uKind = uKind;
+#ifdef VBOX_VMM_TARGET_X86
+    if (uKind == VMI_INTERCEPT_CPUID)
+    {
+        Event.uReg = pVCpu->cpum.GstCtx.eax;
+        Event.uOld = pVCpu->cpum.GstCtx.ecx;
+        Event.cbInstr = pVCpu->hm.s.Vmi.cbHitInstr;
+        Assert(Event.cbInstr >= 2 && Event.cbInstr <= 15);
+        PVMIR3CPU const pCpu = &pThis->paCpus[pVCpu->idCpu];
+        pCpu->uCpuidRip = pVCpu->cpum.GstCtx.rip;
+        VBOXSTRICTRC const rcCpuid = IEMExecDecodedCpuid(pVCpu, (uint8_t)Event.cbInstr);
+        if (rcCpuid == VINF_IEM_RAISED_XCPT)
+        {
+            ASMAtomicUoOrU64(&pVCpu->hm.s.fCtxChanged, HM_CHANGED_RAISED_XCPT_MASK);
+            return VINF_EM_RESCHEDULE;
+        }
+        if (rcCpuid != VINF_SUCCESS)
+            return rcCpuid;
+        pCpu->uCpuidNextRip = pVCpu->cpum.GstCtx.rip;
+        pVCpu->cpum.GstCtx.rip = pCpu->uCpuidRip;
+        ASMAtomicUoOrU64(&pVCpu->hm.s.fCtxChanged, HM_CHANGED_GUEST_RIP | HM_CHANGED_GUEST_RFLAGS);
+    }
+#endif
     bool const fWrite = uKind == VMI_INTERCEPT_CR_WRITE || uKind == VMI_INTERCEPT_MSR_WRITE;
     int rc = VINF_SUCCESS;
     if (fWrite)
@@ -1750,7 +1780,7 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
         Event.GCPtr  = pVCpu->pgm.s.Vmi.GCPtrHit;
     }
 #endif
-    else
+    else if (uKind != VMI_INTERCEPT_CPUID)
     {
         /* An unmapped RIP (a step onto a page not faulted in yet) is reported, not fatal to EM. */
         rc = PGMPhysGCPtr2GCPhys(pVCpu, CPUMGetGuestFlatPC(pVCpu), &Event.GCPhys);
@@ -1828,6 +1858,17 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
             return VINF_EM_DBG_STEPPED;
     }
 
+    if (uKind == VMI_INTERCEPT_CPUID)
+    {
+        PVMIR3CPU const pCpu = &pThis->paCpus[idCpu];
+        if (!pCpu->fInjectedPf && pVCpu->cpum.GstCtx.rip == pCpu->uCpuidRip)
+        {
+            pVCpu->cpum.GstCtx.rip = pCpu->uCpuidNextRip;
+            ASMAtomicUoOrU64(&pVCpu->hm.s.fCtxChanged, HM_CHANGED_GUEST_RIP);
+        }
+        if (pVCpu->dbgf.s.fVmiSingleStep && !pCpu->fInjectedPf)
+            return VINF_EM_DBG_STEPPED;
+    }
     if (fWrite && !pThis->paCpus[idCpu].fInjectedPf)
     {
         /* Execute the write here: back in VT-x it would exit again.  The client may have changed its source register. */
@@ -1879,11 +1920,12 @@ static bool vmiR3HandleIntercept(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbB
             rc = VERR_INVALID_CPU_ID;
         else if (   (   Req.uKind == VMI_INTERCEPT_BREAKPOINT
                      || Req.uKind == VMI_INTERCEPT_SINGLESTEP
-                     || Req.uKind == VMI_INTERCEPT_PAGE_ACCESS)
+                     || Req.uKind == VMI_INTERCEPT_PAGE_ACCESS
+                     || Req.uKind == VMI_INTERCEPT_CPUID)
                  && Req.uReg)
             rc = VERR_INVALID_PARAMETER;
         else if (   Req.uKind < VMI_INTERCEPT_BREAKPOINT
-                 || Req.uKind > VMI_INTERCEPT_PAGE_ACCESS
+                 || Req.uKind > VMI_INTERCEPT_CPUID
                  || (Req.uKind == VMI_INTERCEPT_CR_WRITE && Req.uReg != 0 && Req.uReg != 3 && Req.uReg != 4))
             rc = VERR_NOT_SUPPORTED;
 #ifdef VBOX_VMM_TARGET_X86
@@ -2223,6 +2265,8 @@ static DECLCALLBACK(int) vmiR3InjectPageFaultOnEmt(PVM pVM, PVMIR3 pThis, VMIINJ
     PVMIR3CPU const pCpu = &pThis->paCpus[pVCpu->idCpu];
     if (!pCpu->fParked || TRPMHasTrap(pVCpu))
         return VERR_INVALID_STATE;
+    if (pCpu->uKind == VMI_INTERCEPT_CPUID)
+        return VERR_NOT_SUPPORTED; /* CPUID already produced its outputs before the event. */
     int const rc = TRPMAssertXcptPF(pVCpu, pReq->GCPtr, pReq->uErrorCode);
     if (RT_SUCCESS(rc))
     {
