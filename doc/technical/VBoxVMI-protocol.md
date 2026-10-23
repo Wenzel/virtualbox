@@ -1,4 +1,4 @@
-# VBoxVMI protocol, version 6
+# VBoxVMI protocol, version 8
 
 VBoxVMI is the virtual machine introspection protocol served by a VirtualBox VM
 process built with `VBOX_WITH_VMI` (see `VBoxVMI-design.md`). The C definitions
@@ -439,8 +439,8 @@ followed by `cbData` bytes:
 |---:|---:|---|---|
 | 0 | 4 | `idCpu` | the Parked vCPU |
 | 4 | 2 | `idView` | Memory view to activate, or `VMI_MEMORY_VIEW_KEEP` to retain the Active view |
-| 6 | 2 | `u16Reserved` | zero |
-| 8 | 4 | `fFlags` | bit 0 `VMI_EVENT_REPLY_F_REINJECT` (breakpoint reinjection), other bits 0 |
+| 6 | 2 | `idNextView` | next Active view with `FAST_STEP`; zero otherwise |
+| 8 | 4 | `fFlags` | bit 0 `VMI_EVENT_REPLY_F_REINJECT` (breakpoint reinjection), bit 1 `VMI_EVENT_REPLY_F_FAST_STEP`; other bits 0 |
 | 12 | 4 | `uAction` | 0 `VMI_EVENT_REPLY_CONTINUE`, 1 `VMI_EVENT_REPLY_EMULATE`, 2 `VMI_EVENT_REPLY_EMULATE_READ_DATA`, 3 `VMI_EVENT_REPLY_EMULATE_INSN`, 4 `VMI_EVENT_REPLY_EMULATE_NOWRITE` |
 | 16 | 4 | `cbData` | 0 for actions 0, 1 and 4; 1 to 256 for 2; exactly 16 for 3 |
 | 20 | `cbData` | `abData` | read data (2) or instruction bytes (3) |
@@ -458,6 +458,17 @@ ignored, so no second page access event occurs midway:
   end read as zero), like Xen's and KVM's emulation read data.
 - `EMULATE_INSN` (breakpoint events): `abData` is executed as the instruction
   at RIP instead of the guest's bytes (the int3); RIP then follows it.
+
+`FAST_STEP` requires action `CONTINUE`, an explicit valid `idView` (the
+immediate view), and an independently valid `idNextView`; it cannot be combined
+with reinjection or page-fault injection. Only breakpoint, page access, CR
+write and MSR write events support it. The event vCPU executes one instruction
+in `idView`, activates `idNextView` before its following instruction and does
+not report that step. Other vCPUs are unaffected. A separate ordinary
+single-step intercept remains armed and resumes reporting subsequent steps.
+Hardware MTF is required; unsupported events or hosts reject the reply
+without releasing the parked vCPU.
+
 
 The server answers an emulation reply only after the vCPU ran the instruction
 (a pending event delivery the access belonged to is delivered instead). If
@@ -590,3 +601,6 @@ client.
 - Version 6: synchronous `VMI_MSG_INJECT_PAGE_FAULT` on a Parked vCPU;
   CPUID intercept and event (kind 6), with the original inputs and computed
   output register snapshot.
+- Version 8: `VMI_EVENT_REPLY_F_FAST_STEP` uses the reply's offset 6 as
+  `idNextView`, allowing an automatic per-vCPU view transition after one
+  instruction with no single-step event.

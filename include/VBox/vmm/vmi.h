@@ -57,7 +57,7 @@ RT_C_DECLS_BEGIN
 /** Protocol magic, the bytes "BVMI" on the wire. */
 #define VMI_MAGIC                   UINT32_C(0x494d5642)
 /** Protocol version.  Client and server must match exactly. */
-#define VMI_VERSION                 UINT32_C(7)
+#define VMI_VERSION                 UINT32_C(8)
 /** Maximum size of a message, header included. */
 #define VMI_MSG_SIZE_MAX            _64K
 
@@ -320,6 +320,8 @@ AssertCompileSize(VMIPAGEACCESS, 24);
 
 /** VMIEVENTREPLY::fFlags: deliver the intercepted #BP to the guest (breakpoint events only). */
 #define VMI_EVENT_REPLY_F_REINJECT  UINT32_C(1)
+/** Execute one instruction in idView, then activate idNextView without reporting a step. */
+#define VMI_EVENT_REPLY_F_FAST_STEP UINT32_C(2)
 /** @name Event reply actions (VMIEVENTREPLY::uAction)
  * @{ */
 /** Continue: re-execute (breakpoint, page access) or go on (other events). */
@@ -346,7 +348,8 @@ typedef struct VMIEVENTREPLY
     uint32_t idCpu;
     /** VMI_MEMORY_VIEW_KEEP, or the Memory view to make Active. */
     uint16_t idView;
-    uint16_t u16Reserved;
+    /** Next view for FAST_STEP; zero for other replies. */
+    uint16_t idNextView;
     /** VMI_EVENT_REPLY_F_XXX, other bits zero. */
     uint32_t fFlags;
     /** VMI_EVENT_REPLY_XXX. */
@@ -477,6 +480,7 @@ AssertCompileSize(VMIX86REGS, 416);
 VMMR3_INT_DECL(int)  VMIR3Create(PUVM pUVM, void **ppvVmi);
 VMMR3_INT_DECL(void) VMIR3Terminate(PUVM pUVM, void *pvVmi);
 VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKind);
+VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3CompleteFastStep(PVM pVM, PVMCPU pVCpu);
 #endif
 
 /** @} */

@@ -975,6 +975,11 @@ static VBOXSTRICTRC emR3Debug(PVM pVM, PVMCPU pVCpu, VBOXSTRICTRC rc)
              */
             case VINF_EM_DBG_STEPPED:
 #ifdef VBOX_WITH_VMI
+                if (pVCpu->dbgf.s.fVmiFastStep)
+                {
+                    rc = VMIR3CompleteFastStep(pVM, pVCpu);
+                    break;
+                }
                 if (pVCpu->dbgf.s.fVmiStepped)
                 {
                     if (pVCpu->dbgf.s.fVmiSingleStep)

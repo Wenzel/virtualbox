@@ -365,7 +365,7 @@ static DECLCALLBACK(int) vmiR3InterceptOnEmt(PVM pVM, uint32_t uKind, uint32_t u
             break;
         case VMI_INTERCEPT_SINGLESTEP:
             pVCpu->dbgf.s.fVmiSingleStep = fSet;
-            pVCpu->dbgf.s.fSingleSteppingRaw = fSet;
+            pVCpu->dbgf.s.fSingleSteppingRaw = fSet || pVCpu->dbgf.s.fVmiFastStep;
             if (fSet)
                 pVCpu->dbgf.s.fVmiStepped = true;
             break;
@@ -585,6 +585,9 @@ static DECLCALLBACK(int) vmiR3ClearOnEmt(PVM pVM, PVMIR3 pThis)
     vmiR3InterceptOnEmt(pVM, VMI_INTERCEPT_PAGE_ACCESS, 0, false);
     vmiR3InterceptOnEmt(pVM, VMI_INTERCEPT_CPUID, 0, false);
     vmiR3InterceptOnEmt(pVM, VMI_INTERCEPT_DEBUG, 0, false);
+    pVCpu->dbgf.s.fVmiFastStep = false;
+    pVCpu->dbgf.s.fSingleSteppingRaw = false;
+    pVCpu->dbgf.s.fVmiStepped = false;
     if (pVCpu->pgm.s.Vmi.idView != VMI_MEMORY_VIEW_DEFAULT)
         pgmVmiSwitchEptView(pVCpu, VMI_MEMORY_VIEW_DEFAULT, false);
     pVCpu->hm.s.Vmi.fSkipHit = false;
@@ -593,6 +596,26 @@ static DECLCALLBACK(int) vmiR3ClearOnEmt(PVM pVM, PVMIR3 pThis)
     RT_NOREF(pVM, pThis);
 #endif
     return VINF_SUCCESS;
+}
+
+/** Completes a private MTF step before EM can enter the guest again. */
+VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3CompleteFastStep(PVM pVM, PVMCPU pVCpu)
+{
+    RT_NOREF(pVM);
+    Assert(pVCpu->dbgf.s.fVmiFastStep);
+    uint16_t const idView = pVCpu->dbgf.s.idVmiFastStepNextView;
+    pVCpu->dbgf.s.fVmiFastStep = false;
+    pVCpu->dbgf.s.fSingleSteppingRaw = pVCpu->dbgf.s.fVmiSingleStep;
+    pVCpu->dbgf.s.fVmiStepped = pVCpu->dbgf.s.fVmiSingleStep;
+#ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
+    int const rc = pgmVmiSwitchEptView(pVCpu, idView, pVCpu->pgm.s.Vmi.fIntercept);
+    if (RT_FAILURE(rc))
+        return rc;
+    ASMAtomicUoOrU64(&pVCpu->hm.s.fCtxChanged, HM_CHANGED_GUEST_CR3);
+#else
+    pVCpu->pgm.s.Vmi.idView = idView;
+#endif
+    return VINF_EM_RESCHEDULE;
 }
 
 
@@ -1640,16 +1663,18 @@ static DECLCALLBACK(int) vmiR3ReplyOnEmt(PVM pVM, PVMIR3 pThis, VMIEVENTREPLY co
         return VERR_INVALID_STATE;
     if (pCpu->fInjectedPf && (pReq->uAction != VMI_EVENT_REPLY_CONTINUE || pReq->fFlags))
         return VERR_INVALID_PARAMETER;
-    if (pReq->idView != VMI_MEMORY_VIEW_KEEP && pReq->idView != pVCpu->pgm.s.Vmi.idView)
+    if (pReq->fFlags & VMI_EVENT_REPLY_F_FAST_STEP)
     {
-#ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
-        int rc = pgmVmiSwitchEptView(pVCpu, pReq->idView, pVCpu->pgm.s.Vmi.fIntercept);
-        if (RT_FAILURE(rc))
-            return rc;
-        ASMAtomicUoOrU64(&pVCpu->hm.s.fCtxChanged, HM_CHANGED_GUEST_CR3);
-#else
-        pVCpu->pgm.s.Vmi.idView = pReq->idView;
-#endif
+        if (   pCpu->fInjectedPf || pVCpu->dbgf.s.fVmiFastStep
+            || pReq->uAction != VMI_EVENT_REPLY_CONTINUE
+            || (pReq->fFlags & VMI_EVENT_REPLY_F_REINJECT)
+            || pReq->idView == VMI_MEMORY_VIEW_KEEP
+            || (pCpu->uKind != VMI_INTERCEPT_BREAKPOINT && pCpu->uKind != VMI_INTERCEPT_PAGE_ACCESS
+                && pCpu->uKind != VMI_INTERCEPT_CR_WRITE && pCpu->uKind != VMI_INTERCEPT_MSR_WRITE)
+            || pVM->dbgf.s.fAttached
+            || !HMR3IsVmxEnabled(pVM->pUVM)
+            || !(pVM->hm.s.ForR3.vmx.Msrs.ProcCtls.n.allowed1 & VMX_PROC_CTLS_MONITOR_TRAP_FLAG))
+            return VERR_NOT_SUPPORTED;
     }
     switch (pReq->uAction)
     {
@@ -1668,6 +1693,17 @@ static DECLCALLBACK(int) vmiR3ReplyOnEmt(PVM pVM, PVMIR3 pThis, VMIEVENTREPLY co
                 return VERR_INVALID_PARAMETER;
             break;
     }
+    if (pReq->idView != VMI_MEMORY_VIEW_KEEP && pReq->idView != pVCpu->pgm.s.Vmi.idView)
+    {
+#ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
+        int rc = pgmVmiSwitchEptView(pVCpu, pReq->idView, pVCpu->pgm.s.Vmi.fIntercept);
+        if (RT_FAILURE(rc))
+            return rc;
+        ASMAtomicUoOrU64(&pVCpu->hm.s.fCtxChanged, HM_CHANGED_GUEST_CR3);
+#else
+        pVCpu->pgm.s.Vmi.idView = pReq->idView;
+#endif
+    }
     if (pReq->uAction != VMI_EVENT_REPLY_CONTINUE)
     {
 #ifdef VBOX_VMM_TARGET_X86
@@ -1682,6 +1718,13 @@ static DECLCALLBACK(int) vmiR3ReplyOnEmt(PVM pVM, PVMIR3 pThis, VMIEVENTREPLY co
         RT_NOREF(pbData);
         return VERR_NOT_SUPPORTED;
 #endif
+    }
+    if (pReq->fFlags & VMI_EVENT_REPLY_F_FAST_STEP)
+    {
+        pVCpu->dbgf.s.idVmiFastStepNextView = pReq->idNextView;
+        pVCpu->dbgf.s.fVmiFastStep = true;
+        pVCpu->dbgf.s.fSingleSteppingRaw = true;
+        pVCpu->dbgf.s.fVmiStepped = true;
     }
     pCpu->fReinject = RT_BOOL(pReq->fFlags & VMI_EVENT_REPLY_F_REINJECT);
     pCpu->fParked = false;
@@ -1921,7 +1964,8 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
                 && rcStrict != VINF_EM_RESCHEDULE /* == VINF_IEM_RAISED_XCPT, the guest got its #GP */))
             return rcStrict;
         /* Other informational statuses (PGM syncs) come with force flags HM handles. */
-        return pVCpu->dbgf.s.fVmiSingleStep ? VINF_EM_DBG_STEPPED : VINF_EM_RESCHEDULE;
+        return (pVCpu->dbgf.s.fVmiSingleStep || pVCpu->dbgf.s.fVmiFastStep)
+             ? VINF_EM_DBG_STEPPED : VINF_EM_RESCHEDULE;
     }
 
 #endif /* VBOX_VMM_TARGET_X86 */
@@ -2170,7 +2214,9 @@ static bool vmiR3HandleMemoryView(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
             else
             {
                 for (uint32_t idCpu = 0; idCpu < pVM->cCpus; idCpu++)
-                    if (VMMGetCpuById(pVM, idCpu)->pgm.s.Vmi.idView == Req.idView)
+                    if (   VMMGetCpuById(pVM, idCpu)->pgm.s.Vmi.idView == Req.idView
+                        || (VMMGetCpuById(pVM, idCpu)->dbgf.s.fVmiFastStep
+                            && VMMGetCpuById(pVM, idCpu)->dbgf.s.idVmiFastStepNextView == Req.idView))
                     {
                         rc = VERR_INVALID_STATE;
                         break;
@@ -2339,8 +2385,13 @@ static bool vmiR3HandleEventReply(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
     {
         uint8_t const *pbData = (uint8_t const *)pHdr + sizeof(*pHdr) + sizeof(Req);
         memcpy(&Req, (uint8_t const *)pHdr + sizeof(*pHdr), sizeof(Req));
-        if (   Req.u16Reserved
-            || (Req.fFlags & ~VMI_EVENT_REPLY_F_REINJECT)
+        if (   (!(Req.fFlags & VMI_EVENT_REPLY_F_FAST_STEP) && Req.idNextView)
+            || (Req.fFlags & ~(VMI_EVENT_REPLY_F_REINJECT | VMI_EVENT_REPLY_F_FAST_STEP))
+            || ((Req.fFlags & VMI_EVENT_REPLY_F_FAST_STEP)
+                && (   Req.idView == VMI_MEMORY_VIEW_KEEP
+                    || Req.idNextView >= VMI_MEMORY_VIEW_MAX
+                    || (Req.idNextView != VMI_MEMORY_VIEW_DEFAULT
+                        && !(pThis->pUVM->pVM->pgm.s.bmVmiViews & RT_BIT_32(Req.idNextView)))))
             || (   Req.idView != VMI_MEMORY_VIEW_KEEP
                 && (   Req.idView >= VMI_MEMORY_VIEW_MAX
                     || (Req.idView != VMI_MEMORY_VIEW_DEFAULT

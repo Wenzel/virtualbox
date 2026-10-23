@@ -1301,6 +1301,10 @@ typedef struct DBGFCPU
     bool                    fVmiBpHit;
     /** Raw stepping is VBoxVMI's: VINF_EM_DBG_STEPPED goes to VMIR3, not DBGF. */
     bool                    fVmiStepped;
+    /** One-shot VBoxVMI step pending on this vCPU; suppress its completion event. */
+    bool                    fVmiFastStep;
+    /** View to activate after the one-shot instruction. */
+    uint16_t                idVmiFastStepNextView;
 } DBGFCPU;
 AssertCompileMemberAlignment(DBGFCPU, aEvents, 8);
 AssertCompileMemberSizeAlignment(DBGFCPU, aEvents[0], 8);
