@@ -418,16 +418,18 @@ VirtualBox emulates in ring-3 without VT-x (IEM execution) are not reported.
 The event's vCPU is **Parked** until a reply, but continues to serve register
 requests for itself and VM-wide pause/resume operations. It stays Parked
 across pause and resume. Memory operations and requests for other vCPUs work
-normally. `VMI_MSG_EVENT_REPLY` has a 16-byte `VMIEVENTREPLY` request body
+normally. `VMI_MSG_EVENT_REPLY` has a 20-byte `VMIEVENTREPLY` request body
 followed by `cbData` bytes:
 
 | Offset | Size | Field | Meaning |
 |---:|---:|---|---|
 | 0 | 4 | `idCpu` | the Parked vCPU |
-| 4 | 4 | `fFlags` | bit 0 `VMI_EVENT_REPLY_F_REINJECT` (breakpoint reinjection), other bits 0 |
-| 8 | 4 | `uAction` | 0 `VMI_EVENT_REPLY_CONTINUE`, 1 `VMI_EVENT_REPLY_EMULATE`, 2 `VMI_EVENT_REPLY_EMULATE_READ_DATA`, 3 `VMI_EVENT_REPLY_EMULATE_INSN` |
-| 12 | 4 | `cbData` | 0 for actions 0 and 1, 1 to 256 for 2, exactly 16 for 3 |
-| 16 | `cbData` | `abData` | read data (2) or instruction bytes (3) |
+| 4 | 2 | `idView` | Memory view to activate, or `VMI_MEMORY_VIEW_KEEP` to retain the Active view |
+| 6 | 2 | `u16Reserved` | zero |
+| 8 | 4 | `fFlags` | bit 0 `VMI_EVENT_REPLY_F_REINJECT` (breakpoint reinjection), other bits 0 |
+| 12 | 4 | `uAction` | 0 `VMI_EVENT_REPLY_CONTINUE`, 1 `VMI_EVENT_REPLY_EMULATE`, 2 `VMI_EVENT_REPLY_EMULATE_READ_DATA`, 3 `VMI_EVENT_REPLY_EMULATE_INSN`, 4 `VMI_EVENT_REPLY_EMULATE_NOWRITE` |
+| 16 | 4 | `cbData` | 0 for actions 0, 1 and 4; 1 to 256 for 2; exactly 16 for 3 |
+| 20 | `cbData` | `abData` | read data (2) or instruction bytes (3) |
 
 Continue releases the vCPU as described per event kind (a page access is
 retried). The emulation actions run the event's instruction once through
@@ -435,6 +437,8 @@ VirtualBox's instruction emulator (IEM) with every page access restriction
 ignored, so no second page access event occurs midway:
 
 - `EMULATE` (page access events): the instruction as it is.
+- `EMULATE_NOWRITE` (page access events): the instruction runs but its RAM writes
+  are discarded.
 - `EMULATE_READ_DATA` (page access events): the instruction's memory reads
   return `abData` instead of guest memory, consumed in order (bytes past its
   end read as zero), like Xen's and KVM's emulation read data.
@@ -461,11 +465,11 @@ after it. Reply body is empty. A reply while paused succeeds and the vCPU
 continues after resume (a CR or MSR write executes only then; an emulation
 runs at once). Errors leave the vCPU Parked:
 
-- `VERR_INVALID_PARAMETER` (-2): body shorter than 16 bytes, `cbData` not
+- `VERR_INVALID_PARAMETER` (-2): body shorter than 20 bytes, `cbData` not
   matching the body or the action, unknown action or flags, reinjection
   requested for a single-step, CR, MSR or page access event or combined with
-  an emulation action, `EMULATE` or `EMULATE_READ_DATA` at an event other than
-  a page access, `EMULATE_INSN` at an event other than a breakpoint;
+  an emulation action, `EMULATE`, `EMULATE_NOWRITE` or `EMULATE_READ_DATA` at an
+  event other than a page access, `EMULATE_INSN` at an event other than a breakpoint;
 - `VERR_INVALID_CPU_ID` (-1018): unknown vCPU;
 - `VERR_INVALID_STATE` (-79): vCPU not Parked, including a second reply;
 - an emulation failure, see above.

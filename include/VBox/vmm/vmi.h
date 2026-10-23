@@ -57,7 +57,7 @@ RT_C_DECLS_BEGIN
 /** Protocol magic, the bytes "BVMI" on the wire. */
 #define VMI_MAGIC                   UINT32_C(0x494d5642)
 /** Protocol version.  Client and server must match exactly. */
-#define VMI_VERSION                 UINT32_C(4)
+#define VMI_VERSION                 UINT32_C(5)
 /** Maximum size of a message, header included. */
 #define VMI_MSG_SIZE_MAX            _64K
 
@@ -304,6 +304,8 @@ AssertCompileSize(VMIPAGEACCESS, 24);
 #define VMI_EVENT_REPLY_EMULATE_READ_DATA   UINT32_C(2)
 /** Run abData as the instruction at RIP of a breakpoint event. */
 #define VMI_EVENT_REPLY_EMULATE_INSN        UINT32_C(3)
+/** Like VMI_EVENT_REPLY_EMULATE, but memory writes are discarded. */
+#define VMI_EVENT_REPLY_EMULATE_NOWRITE     UINT32_C(4)
 /** @} */
 /** Maximum VMIEVENTREPLY::cbData of VMI_EVENT_REPLY_EMULATE_READ_DATA. */
 #define VMI_EVENT_REPLY_READ_DATA_MAX       256

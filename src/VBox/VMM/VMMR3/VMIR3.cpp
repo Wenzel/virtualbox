@@ -1494,7 +1494,7 @@ static bool vmiR3HandleRegs(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbBody)
  *
  * @returns VBox status code, the failure to report if IEM could not run it.
  * @param   pVCpu       The cross context virtual CPU structure of the calling EMT.
- * @param   uAction     VMI_EVENT_REPLY_EMULATE, _EMULATE_READ_DATA or _EMULATE_INSN.
+         * @param   uAction     VMI_EVENT_REPLY_EMULATE, _EMULATE_READ_DATA, _EMULATE_INSN or _EMULATE_NOWRITE.
  * @param   pbData      The read data or instruction bytes.
  * @param   cbData      Their size (validated).
  * @param   prcEmulated Where to store IEM's status on success.
@@ -1563,7 +1563,8 @@ static int vmiR3Emulate(PVMCPU pVCpu, uint32_t uAction, uint8_t const *pbData, u
     pVCpu->pgm.s.Vmi.pbReadData = NULL;
     bool const fCompleted = rcStrict == VINF_SUCCESS || rcStrict == VINF_EM_RESCHEDULE
                          || (fInt3 && rcStrict == VINF_EM_DBG_BREAKPOINT);
-    PGMPhysVmiEndEmulation(pVCpu, fCompleted);
+    bool const fCommit = fCompleted && uAction != VMI_EVENT_REPLY_EMULATE_NOWRITE;
+    PGMPhysVmiEndEmulation(pVCpu, fCommit);
     IEMTlbInvalidateAll(pVCpu);
 
     int rc = VINF_SUCCESS;
@@ -1640,6 +1641,7 @@ static DECLCALLBACK(int) vmiR3ReplyOnEmt(PVM pVM, PVMIR3 pThis, VMIEVENTREPLY co
                 return VERR_INVALID_PARAMETER;
             break;
         case VMI_EVENT_REPLY_EMULATE:
+        case VMI_EVENT_REPLY_EMULATE_NOWRITE:
         case VMI_EVENT_REPLY_EMULATE_READ_DATA:
             if (pCpu->uKind != VMI_INTERCEPT_PAGE_ACCESS)
                 return VERR_INVALID_PARAMETER;
@@ -2224,9 +2226,9 @@ static bool vmiR3HandleEventReply(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
                     || (Req.idView != VMI_MEMORY_VIEW_DEFAULT
                         && !(pThis->pUVM->pVM->pgm.s.bmVmiViews & RT_BIT_32(Req.idView)))))
             || Req.cbData != cbBody - sizeof(Req)
-            || Req.uAction > VMI_EVENT_REPLY_EMULATE_INSN
+            || Req.uAction > VMI_EVENT_REPLY_EMULATE_NOWRITE
             || ((Req.fFlags & VMI_EVENT_REPLY_F_REINJECT) && Req.uAction != VMI_EVENT_REPLY_CONTINUE)
-            || (  Req.uAction <= VMI_EVENT_REPLY_EMULATE           ? Req.cbData != 0
+            || (  Req.uAction == VMI_EVENT_REPLY_EMULATE || Req.uAction == VMI_EVENT_REPLY_EMULATE_NOWRITE           ? Req.cbData != 0
                 : Req.uAction == VMI_EVENT_REPLY_EMULATE_READ_DATA ? Req.cbData - 1 >= VMI_EVENT_REPLY_READ_DATA_MAX
                 :                                                    Req.cbData != VMI_EVENT_REPLY_INSN_SIZE))
             rc = VERR_INVALID_PARAMETER;
