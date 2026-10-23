@@ -57,7 +57,7 @@ RT_C_DECLS_BEGIN
 /** Protocol magic, the bytes "BVMI" on the wire. */
 #define VMI_MAGIC                   UINT32_C(0x494d5642)
 /** Protocol version.  Client and server must match exactly. */
-#define VMI_VERSION                 UINT32_C(3)
+#define VMI_VERSION                 UINT32_C(4)
 /** Maximum size of a message, header included. */
 #define VMI_MSG_SIZE_MAX            _64K
 
@@ -424,6 +424,12 @@ typedef struct VMIX86REGS
     uint64_t    msrSysEnterEip;
     /** MSR_IA32_APICBASE. */
     uint64_t    msrApicBase;
+    /** MSR_IA32_K8_CSTAR. */
+    uint64_t    msrCSTAR;
+    /** MSR_K8_SF_MASK. */
+    uint64_t    msrSfMask;
+    /** MSR_K8_KERNEL_GS_BASE. */
+    uint64_t    msrKernelGsBase;
     /** The segment registers, in instruction encoding order. */
     VMIX86SEG   es;
     VMIX86SEG   cs;
@@ -436,7 +442,7 @@ typedef struct VMIX86REGS
     VMIX86DTR   gdtr;
     VMIX86DTR   idtr;
 } VMIX86REGS;
-AssertCompileSize(VMIX86REGS, 392);
+AssertCompileSize(VMIX86REGS, 416);
 
 #ifdef IN_RING3
 VMMR3_INT_DECL(int)  VMIR3Create(PUVM pUVM, void **ppvVmi);

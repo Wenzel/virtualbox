@@ -1114,7 +1114,8 @@ static bool vmiR3HandleVCpuCount(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbB
  *  whose old value may not be writable back (APIC mode transitions). */
 static uint32_t const g_aidVmiMsrs[] =
 {
-    MSR_IA32_SYSENTER_CS, MSR_IA32_SYSENTER_ESP, MSR_IA32_SYSENTER_EIP, MSR_K6_STAR, MSR_K8_LSTAR, MSR_IA32_APICBASE
+    MSR_IA32_SYSENTER_CS, MSR_IA32_SYSENTER_ESP, MSR_IA32_SYSENTER_EIP, MSR_K6_STAR, MSR_K8_LSTAR, MSR_IA32_APICBASE,
+    MSR_K8_CSTAR, MSR_K8_SF_MASK, MSR_K8_KERNEL_GS_BASE
 };
 
 
@@ -1129,7 +1130,10 @@ static void vmiR3RegsGetMsrValues(VMIX86REGS const *pRegs, uint64_t pauValues[RT
     pauValues[3] = pRegs->msrSTAR;
     pauValues[4] = pRegs->msrLSTAR;
     pauValues[5] = pRegs->msrApicBase;
-    AssertCompile(RT_ELEMENTS(g_aidVmiMsrs) == 6);
+    pauValues[6] = pRegs->msrCSTAR;
+    pauValues[7] = pRegs->msrSfMask;
+    pauValues[8] = pRegs->msrKernelGsBase;
+    AssertCompile(RT_ELEMENTS(g_aidVmiMsrs) == 9);
 }
 
 
@@ -1186,6 +1190,9 @@ static DECLCALLBACK(int) vmiR3RegsReadOnEmt(PVM pVM, VMIX86REGS *pRegs)
     pRegs->msrSysEnterEsp = vmiR3QueryMsr(pVCpu, MSR_IA32_SYSENTER_ESP);
     pRegs->msrSysEnterEip = vmiR3QueryMsr(pVCpu, MSR_IA32_SYSENTER_EIP);
     pRegs->msrApicBase    = vmiR3QueryMsr(pVCpu, MSR_IA32_APICBASE);
+    pRegs->msrCSTAR       = vmiR3QueryMsr(pVCpu, MSR_K8_CSTAR);
+    pRegs->msrSfMask      = vmiR3QueryMsr(pVCpu, MSR_K8_SF_MASK);
+    pRegs->msrKernelGsBase = vmiR3QueryMsr(pVCpu, MSR_K8_KERNEL_GS_BASE);
     vmiR3SegGet(&pRegs->es,   &pCtx->es);
     vmiR3SegGet(&pRegs->cs,   &pCtx->cs);
     vmiR3SegGet(&pRegs->ss,   &pCtx->ss);
