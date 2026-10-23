@@ -531,6 +531,13 @@ VMM_INT_DECL(int) DBGFTrap01Handler(PVM pVM, PVMCPU pVCpu, PCPUMCTX pCtx, RTGCUI
     }
 
     LogFlow(("DBGFRZTrap01Handler: guest debug event %#x at %04x:%RGv!\n", (uint32_t)uDr6, pCtx->cs.Sel, pCtx->rip));
+#ifdef VBOX_WITH_VMI
+    if (pVCpu->dbgf.s.fVmiDebug)
+    {
+        pVCpu->dbgf.s.fVmiDebugHit = true;
+        return VINF_EM_DBG_BREAKPOINT;
+    }
+#endif
     return VINF_EM_RAW_GUEST_TRAP;
 }
 #endif

@@ -1293,6 +1293,10 @@ typedef struct DBGFCPU
     bool                    fVmiBreakpoint;
     /** VBoxVMI single-step intercept set on this vCPU (by VMIR3, on this EMT). */
     bool                    fVmiSingleStep;
+    /** VBoxVMI debug exception intercept set on this vCPU (by VMIR3, on this EMT). */
+    bool                    fVmiDebug;
+    /** The pending VINF_EM_DBG_BREAKPOINT is VBoxVMI's debug exception, not DBGF's. */
+    bool                    fVmiDebugHit;
     /** The pending VINF_EM_DBG_BREAKPOINT is VBoxVMI's, not a DBGF breakpoint's. */
     bool                    fVmiBpHit;
     /** Raw stepping is VBoxVMI's: VINF_EM_DBG_STEPPED goes to VMIR3, not DBGF. */

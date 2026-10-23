@@ -336,6 +336,7 @@ static DECLCALLBACK(int) vmiR3InterceptOnEmt(PVM pVM, uint32_t uKind, uint32_t u
         case VMI_INTERCEPT_CR_WRITE:   fIsSet = RT_BOOL(pVCpu->hm.s.Vmi.fCrWrites & RT_BIT_32(uReg)); break;
         case VMI_INTERCEPT_PAGE_ACCESS: fIsSet = pVCpu->pgm.s.Vmi.fIntercept; break;
         case VMI_INTERCEPT_CPUID:      fIsSet = pVCpu->hm.s.Vmi.fCpuidIntercept; break;
+        case VMI_INTERCEPT_DEBUG:      fIsSet = pVCpu->dbgf.s.fVmiDebug; break;
         default:
             while (iMsr < pVCpu->hm.s.Vmi.cMsrs && pVCpu->hm.s.Vmi.aMsrs[iMsr].idMsr != uReg)
                 iMsr++;
@@ -375,6 +376,9 @@ static DECLCALLBACK(int) vmiR3InterceptOnEmt(PVM pVM, uint32_t uKind, uint32_t u
             break;
         case VMI_INTERCEPT_CPUID:
             pVCpu->hm.s.Vmi.fCpuidIntercept = fSet;
+            break;
+        case VMI_INTERCEPT_DEBUG:
+            pVCpu->dbgf.s.fVmiDebug = fSet;
             break;
         case VMI_INTERCEPT_PAGE_ACCESS:
 #ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
@@ -580,6 +584,7 @@ static DECLCALLBACK(int) vmiR3ClearOnEmt(PVM pVM, PVMIR3 pThis)
         vmiR3InterceptOnEmt(pVM, VMI_INTERCEPT_MSR_WRITE, pVCpu->hm.s.Vmi.aMsrs[i].idMsr, false);
     vmiR3InterceptOnEmt(pVM, VMI_INTERCEPT_PAGE_ACCESS, 0, false);
     vmiR3InterceptOnEmt(pVM, VMI_INTERCEPT_CPUID, 0, false);
+    vmiR3InterceptOnEmt(pVM, VMI_INTERCEPT_DEBUG, 0, false);
     if (pVCpu->pgm.s.Vmi.idView != VMI_MEMORY_VIEW_DEFAULT)
         pgmVmiSwitchEptView(pVCpu, VMI_MEMORY_VIEW_DEFAULT, false);
     pVCpu->hm.s.Vmi.fSkipHit = false;
@@ -1649,7 +1654,7 @@ static DECLCALLBACK(int) vmiR3ReplyOnEmt(PVM pVM, PVMIR3 pThis, VMIEVENTREPLY co
     switch (pReq->uAction)
     {
         case VMI_EVENT_REPLY_CONTINUE:
-            if ((pReq->fFlags & VMI_EVENT_REPLY_F_REINJECT) && pCpu->uKind != VMI_INTERCEPT_BREAKPOINT)
+            if ((pReq->fFlags & VMI_EVENT_REPLY_F_REINJECT) && pCpu->uKind != VMI_INTERCEPT_BREAKPOINT && pCpu->uKind != VMI_INTERCEPT_DEBUG)
                 return VERR_INVALID_PARAMETER;
             break;
         case VMI_EVENT_REPLY_EMULATE:
@@ -1757,6 +1762,10 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
         pVCpu->cpum.GstCtx.rip = pCpu->uCpuidRip;
         ASMAtomicUoOrU64(&pVCpu->hm.s.fCtxChanged, HM_CHANGED_GUEST_RIP | HM_CHANGED_GUEST_RFLAGS);
     }
+    else if (uKind == VMI_INTERCEPT_DEBUG)
+    {
+        Event.uReg = (uint32_t)pVCpu->cpum.GstCtx.dr[6];
+    }
 #endif
     bool const fWrite = uKind == VMI_INTERCEPT_CR_WRITE || uKind == VMI_INTERCEPT_MSR_WRITE;
     int rc = VINF_SUCCESS;
@@ -1780,7 +1789,7 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
         Event.GCPtr  = pVCpu->pgm.s.Vmi.GCPtrHit;
     }
 #endif
-    else if (uKind != VMI_INTERCEPT_CPUID)
+    else if (uKind != VMI_INTERCEPT_CPUID && uKind != VMI_INTERCEPT_DEBUG)
     {
         /* An unmapped RIP (a step onto a page not faulted in yet) is reported, not fatal to EM. */
         rc = PGMPhysGCPtr2GCPhys(pVCpu, CPUMGetGuestFlatPC(pVCpu), &Event.GCPhys);
@@ -1837,12 +1846,35 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
         }
     }
 
-    if (pThis->paCpus[idCpu].fReinject)
+    if (pThis->paCpus[idCpu].fReinject && uKind == VMI_INTERCEPT_BREAKPOINT)
     {
         rc = TRPMAssertTrap(pVCpu, X86_XCPT_BP, TRPM_SOFTWARE_INT);
         if (RT_FAILURE(rc))
             return rc;
         TRPMSetInstrLength(pVCpu, (uint8_t)pThis->paCpus[idCpu].cbInstr);
+    }
+
+    if (pThis->paCpus[idCpu].fReinject && uKind == VMI_INTERCEPT_DEBUG)
+    {
+#ifdef VBOX_VMM_TARGET_X86
+        /* Reinject #DB preserving the exit interruption type (INT1/ICEBP vs hardware #DB). */
+        uint32_t const uIntType = VMX_ENTRY_INT_INFO_TYPE(pVCpu->hm.s.Vmi.uDbExitIntInfo);
+        Assert(VMX_ENTRY_INT_INFO_VECTOR(pVCpu->hm.s.Vmi.uDbExitIntInfo) == X86_XCPT_DB);
+        /* Restore the original DR6 from the VM exit so Linux's exc_debug doesn't ignore it. */
+        pVCpu->cpum.GstCtx.dr[6] &= ~X86_DR6_B_MASK;
+        pVCpu->cpum.GstCtx.dr[6] |= pVCpu->hm.s.Vmi.uDbExitDR6;
+        rc = TRPMAssertTrap(pVCpu, X86_XCPT_DB,
+                           uIntType == VMX_EXIT_INT_INFO_TYPE_PRIV_SW_XCPT ? TRPM_SOFTWARE_INT : TRPM_TRAP);
+        if (RT_FAILURE(rc))
+            return rc;
+        if (uIntType == VMX_EXIT_INT_INFO_TYPE_PRIV_SW_XCPT)
+        {
+            TRPMSetTrapDueToIcebp(pVCpu);
+            TRPMSetInstrLength(pVCpu, (uint8_t)pVCpu->hm.s.Vmi.cbDbInstr); /* INT1/ICEBP */
+        }
+#else
+        RT_NOREF(uKind);
+#endif
     }
 
 #ifdef VBOX_VMM_TARGET_X86
@@ -1921,11 +1953,12 @@ static bool vmiR3HandleIntercept(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbB
         else if (   (   Req.uKind == VMI_INTERCEPT_BREAKPOINT
                      || Req.uKind == VMI_INTERCEPT_SINGLESTEP
                      || Req.uKind == VMI_INTERCEPT_PAGE_ACCESS
-                     || Req.uKind == VMI_INTERCEPT_CPUID)
+                     || Req.uKind == VMI_INTERCEPT_CPUID
+                     || Req.uKind == VMI_INTERCEPT_DEBUG)
                  && Req.uReg)
             rc = VERR_INVALID_PARAMETER;
         else if (   Req.uKind < VMI_INTERCEPT_BREAKPOINT
-                 || Req.uKind > VMI_INTERCEPT_CPUID
+                 || Req.uKind > VMI_INTERCEPT_DEBUG
                  || (Req.uKind == VMI_INTERCEPT_CR_WRITE && Req.uReg != 0 && Req.uReg != 3 && Req.uReg != 4))
             rc = VERR_NOT_SUPPORTED;
 #ifdef VBOX_VMM_TARGET_X86

@@ -57,7 +57,7 @@ RT_C_DECLS_BEGIN
 /** Protocol magic, the bytes "BVMI" on the wire. */
 #define VMI_MAGIC                   UINT32_C(0x494d5642)
 /** Protocol version.  Client and server must match exactly. */
-#define VMI_VERSION                 UINT32_C(6)
+#define VMI_VERSION                 UINT32_C(7)
 /** Maximum size of a message, header included. */
 #define VMI_MSG_SIZE_MAX            _64K
 
@@ -240,6 +240,9 @@ AssertCompileSize(VMIINJECTPAGEFAULT, 24);
  *  carries the original EAX leaf in uReg and ECX subleaf in uOld; computed
  *  outputs are available through VMI_MSG_REGS_READ while the vCPU is parked. */
 #define VMI_INTERCEPT_CPUID         UINT32_C(6)
+/** Intercept and event kind: a debug exception (#DB) reported before
+ *  reinjection (VT-x only). The event carries DR6 in uReg. */
+#define VMI_INTERCEPT_DEBUG         UINT32_C(7)
 /** Maximum number of MSR write intercepts per vCPU. */
 #define VMI_MSR_INTERCEPTS_MAX      64
 /**

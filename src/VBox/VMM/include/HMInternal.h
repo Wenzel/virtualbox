@@ -1110,6 +1110,10 @@ typedef struct HMCPU
         uint32_t                uHitReg;
         /** Length of the intercepted CPUID instruction (including prefixes). */
         uint32_t                cbHitInstr;
+        /** Debug exception's exit interruption info and instruction length for reinjection. */
+        uint32_t                uDbExitIntInfo;
+        uint32_t                cbDbInstr;
+        uint64_t                uDbExitDR6;
         /** Set by VMIR3 when IEM could not execute a reported write. */
         bool                    fSkipHit;
         /** Instruction address and register identifying the write to execute once in VT-x. */

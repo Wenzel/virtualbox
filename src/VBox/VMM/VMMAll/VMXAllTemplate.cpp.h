@@ -7502,6 +7502,46 @@ static VBOXSTRICTRC vmxHCExitXcptDB(PVMCPUCC pVCpu, PVMXTRANSIENT pVmxTransient)
         return VINF_SUCCESS;
     }
 
+#ifdef VBOX_WITH_VMI
+    /*
+     * VBoxVMI debug exception intercept: if not a hypervisor debug event and DBGF returned
+     * VINF_EM_DBG_BREAKPOINT, it's a VMI debug exception. Update guest DR6/DR7, save exit
+     * info for reinjection, and deliver to ring-3.
+     */
+    if (rc == VINF_EM_DBG_BREAKPOINT && !pVmxTransient->fWasHyperDebugStateActive)
+    {
+#ifndef IN_NEM_DARWIN
+        VMMRZCallRing3Disable(pVCpu);
+        HM_DISABLE_PREEMPT(pVCpu);
+
+        pVCpu->cpum.GstCtx.dr[6] &= ~X86_DR6_B_MASK;
+        pVCpu->cpum.GstCtx.dr[6] |= uDR6;
+        if (CPUMIsGuestDebugStateActive(pVCpu))
+            ASMSetDR6(pVCpu->cpum.GstCtx.dr[6]);
+
+        HM_RESTORE_PREEMPT();
+        VMMRZCallRing3Enable(pVCpu);
+#endif
+
+        rc = vmxHCImportGuestState<CPUMCTX_EXTRN_DR7>(pVCpu, pVmxTransient->pVmcsInfo, __FUNCTION__);
+        AssertRCReturn(rc, rc);
+
+        pVCpu->cpum.GstCtx.dr[7] &= ~(uint64_t)X86_DR7_GD;
+        pVCpu->cpum.GstCtx.dr[7] &= ~(uint64_t)X86_DR7_RAZ_MASK;
+        pVCpu->cpum.GstCtx.dr[7] |= X86_DR7_RA1_MASK;
+
+        rc = VMX_VMCS_WRITE_NW(pVCpu, VMX_VMCS_GUEST_DR7, pVCpu->cpum.GstCtx.dr[7]);
+        AssertRC(rc);
+
+        /* Save exit info for reinjection: the reply will use TRPMAssertTrap with the preserved type. */
+        pVCpu->hm.s.Vmi.uDbExitIntInfo = pVmxTransient->uExitIntInfo;
+        pVCpu->hm.s.Vmi.cbDbInstr = pVmxTransient->cbExitInstr;
+        pVCpu->hm.s.Vmi.uDbExitDR6 = uDR6;
+
+        return VINF_EM_DBG_BREAKPOINT;
+    }
+#endif
+
     /*
      * Not a guest trap, must be a hypervisor related debug event then.
      * Update DR6 in case someone is interested in it.

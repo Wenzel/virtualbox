@@ -999,6 +999,13 @@ static VBOXSTRICTRC emR3Debug(PVM pVM, PVMCPU pVCpu, VBOXSTRICTRC rc)
                        ? VMIR3DebugEvent(pVM, pVCpu, VMI_INTERCEPT_BREAKPOINT)
                        : VINF_EM_RESCHEDULE;
                 }
+                else if (pVCpu->dbgf.s.fVmiDebugHit)
+                {
+                    pVCpu->dbgf.s.fVmiDebugHit = false;
+                    rc = pVCpu->dbgf.s.fVmiDebug
+                       ? VMIR3DebugEvent(pVM, pVCpu, VMI_INTERCEPT_DEBUG)
+                       : VINF_EM_RESCHEDULE;
+                }
 # ifdef VBOX_VMM_TARGET_X86
                 else if (pVCpu->hm.s.Vmi.uHitKind)
                 {
