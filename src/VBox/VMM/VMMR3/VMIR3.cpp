@@ -2228,9 +2228,10 @@ static bool vmiR3HandleEventReply(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
             || Req.cbData != cbBody - sizeof(Req)
             || Req.uAction > VMI_EVENT_REPLY_EMULATE_NOWRITE
             || ((Req.fFlags & VMI_EVENT_REPLY_F_REINJECT) && Req.uAction != VMI_EVENT_REPLY_CONTINUE)
-            || (  Req.uAction == VMI_EVENT_REPLY_EMULATE || Req.uAction == VMI_EVENT_REPLY_EMULATE_NOWRITE           ? Req.cbData != 0
+            || (  Req.uAction == VMI_EVENT_REPLY_EMULATE || Req.uAction == VMI_EVENT_REPLY_EMULATE_NOWRITE ? Req.cbData != 0
                 : Req.uAction == VMI_EVENT_REPLY_EMULATE_READ_DATA ? Req.cbData - 1 >= VMI_EVENT_REPLY_READ_DATA_MAX
-                :                                                    Req.cbData != VMI_EVENT_REPLY_INSN_SIZE))
+                : Req.uAction == VMI_EVENT_REPLY_EMULATE_INSN ? Req.cbData != VMI_EVENT_REPLY_INSN_SIZE
+                :                                                Req.cbData != 0))
             rc = VERR_INVALID_PARAMETER;
         else if (Req.idCpu >= pThis->pUVM->cCpus)
             rc = VERR_INVALID_CPU_ID;
