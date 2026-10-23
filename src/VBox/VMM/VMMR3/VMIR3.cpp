@@ -105,6 +105,8 @@ typedef struct VMIR3CPU
 {
     /** Set while the vCPU waits for the reply to its event. */
     bool        fParked;
+    /** A page fault was injected while parked; deliver it before the intercepted instruction. */
+    bool        fInjectedPf;
     /** Set by the reply: deliver the intercepted #BP to the guest. */
     bool        fReinject;
     /** Set by an emulation reply: the instruction ran, see rcEmulated. */
@@ -1623,6 +1625,8 @@ static DECLCALLBACK(int) vmiR3ReplyOnEmt(PVM pVM, PVMIR3 pThis, VMIEVENTREPLY co
     PVMIR3CPU const pCpu = &pThis->paCpus[pVCpu->idCpu];
     if (!pCpu->fParked)
         return VERR_INVALID_STATE;
+    if (pCpu->fInjectedPf && (pReq->uAction != VMI_EVENT_REPLY_CONTINUE || pReq->fFlags))
+        return VERR_INVALID_PARAMETER;
     if (pReq->idView != VMI_MEMORY_VIEW_KEEP && pReq->idView != pVCpu->pgm.s.Vmi.idView)
     {
 #ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
@@ -1762,6 +1766,7 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
     pThis->paCpus[idCpu].uKind = uKind;
     pThis->paCpus[idCpu].cbInstr = Event.cbInstr;
     pThis->paCpus[idCpu].fReinject = false;
+    pThis->paCpus[idCpu].fInjectedPf = false;
     pThis->paCpus[idCpu].fEmulated = false;
     pThis->paCpus[idCpu].fParked = true;
     RTSemFastMutexRequest(pThis->hMtxEvents);
@@ -1823,7 +1828,7 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
             return VINF_EM_DBG_STEPPED;
     }
 
-    if (fWrite)
+    if (fWrite && !pThis->paCpus[idCpu].fInjectedPf)
     {
         /* Execute the write here: back in VT-x it would exit again.  The client may have changed its source register. */
         IEMTlbInvalidateAll(pVCpu);
@@ -2210,6 +2215,44 @@ static bool vmiR3HandlePageAccess(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
 }
 
 
+/** Asserts a guest #PF on the parked vCPU's EMT without releasing it. */
+static DECLCALLBACK(int) vmiR3InjectPageFaultOnEmt(PVM pVM, PVMIR3 pThis, VMIINJECTPAGEFAULT const *pReq)
+{
+    PVMCPU const pVCpu = VMMGetCpu(pVM);
+    Assert(pVCpu->idCpu == pReq->idCpu);
+    PVMIR3CPU const pCpu = &pThis->paCpus[pVCpu->idCpu];
+    if (!pCpu->fParked || TRPMHasTrap(pVCpu))
+        return VERR_INVALID_STATE;
+    int const rc = TRPMAssertXcptPF(pVCpu, pReq->GCPtr, pReq->uErrorCode);
+    if (RT_SUCCESS(rc))
+    {
+        Assert(TRPMHasTrap(pVCpu) && pCpu->fParked);
+        pCpu->fInjectedPf = true;
+    }
+    return rc;
+}
+
+/** Validates and routes a page-fault injection to the parked vCPU. */
+static bool vmiR3HandleInjectPageFault(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbBody)
+{
+    VMIINJECTPAGEFAULT Req;
+    int rc = VERR_INVALID_PARAMETER;
+    if (cbBody == sizeof(Req))
+    {
+        memcpy(&Req, (uint8_t const *)pHdr + sizeof(*pHdr), sizeof(Req));
+        if (Req.u32Reserved1 || Req.u32Reserved2)
+            rc = VERR_INVALID_PARAMETER;
+        else if (Req.idCpu >= pThis->pUVM->cCpus)
+            rc = VERR_INVALID_CPU_ID;
+        else
+            rc = VMR3ReqCallWaitU(pThis->pUVM, Req.idCpu, (PFNRT)vmiR3InjectPageFaultOnEmt, 3,
+                                  pThis->pUVM->pVM, pThis, &Req);
+    }
+    if (RT_SUCCESS(rc))
+        rc = VINF_SUCCESS;
+    return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
+}
+
 /** Validates the reply before handing it to its parked EMT. */
 static bool vmiR3HandleEventReply(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbBody)
 {
@@ -2309,6 +2352,8 @@ static bool vmiR3HandleMsg(PVMIR3 pThis)
         case VMI_MSG_HIDDEN_PAGE_ALLOC:
         case VMI_MSG_HIDDEN_PAGE_FREE:
             return vmiR3HandleHiddenPage(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+        case VMI_MSG_INJECT_PAGE_FAULT:
+            return vmiR3HandleInjectPageFault(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
 #ifdef VBOX_VMM_TARGET_X86
         case VMI_MSG_MEMORY_VIEWS:
         case VMI_MSG_MEMORY_VIEW_CREATE:

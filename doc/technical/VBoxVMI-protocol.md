@@ -1,4 +1,4 @@
-# VBoxVMI protocol, version 2
+# VBoxVMI protocol, version 6
 
 VBoxVMI is the virtual machine introspection protocol served by a VirtualBox VM
 process built with `VBOX_WITH_VMI` (see `VBoxVMI-design.md`). The C definitions
@@ -62,6 +62,7 @@ connection. An event has `fFlags` and `rc` zero.
 | `0x000d` | `VMI_MSG_EVENT` | `VMIEVENT` (server to client only) | 2 |
 | `0x000e` | `VMI_MSG_PAGE_ACCESS_SET` | `VMIPAGEACCESS` | 2 |
 | `0x000f` | `VMI_MSG_PAGE_ACCESS_GET` | `VMIPAGEACCESS` | 2 |
+| `0x001a` | `VMI_MSG_INJECT_PAGE_FAULT` | `VMIINJECTPAGEFAULT` | 6 |
 
 Any other type is answered with `VERR_NOT_SUPPORTED` (-37) and an empty body;
 the connection stays up.
@@ -73,7 +74,7 @@ the connection stays up.
 | Offset | Size | Field        | Value |
 |-------:|-----:|--------------|-------|
 | 0      | 4    | `u32Magic`   | `0x494d5642`, the bytes `"BVMI"` |
-| 4      | 4    | `u32Version` | Protocol version of the sender, `2` |
+| 4      | 4    | `u32Version` | Protocol version of the sender, `6` |
 
 1. **Greeting.** Right after accepting, the server sends `VMI_MSG_HELLO` with
    `idReq` 0, `fFlags` 0, its own magic and version, and `rc`:
@@ -481,6 +482,31 @@ reinjection (a pending CR or MSR write then executes, a page access is retried
 and succeeds), and then releases any client-owned pause. A breakpoint byte the
 client left in guest memory is not removed by the server.
 
+### Page-fault injection
+
+`VMI_MSG_INJECT_PAGE_FAULT` synchronously schedules a guest #PF on a Parked
+vCPU, before its ordinary `VMI_MSG_EVENT_REPLY`. Its 24-byte request body is:
+
+| Offset | Size | Field | Meaning |
+|---:|---:|---|---|
+| 0 | 4 | `idCpu` | vCPU ID |
+| 4 | 4 | `u32Reserved1` | zero |
+| 8 | 8 | `GCPtr` | guest virtual fault address (CR2) |
+| 16 | 4 | `uErrorCode` | x86 page-fault error code, passed through verbatim |
+| 20 | 4 | `u32Reserved2` | zero |
+
+The server executes the request on that vCPU's EMT and replies with an empty
+body only after the #PF is pending. The request does not release the vCPU: send
+an ordinary `EVENT_REPLY` with `CONTINUE` and no reinject flag afterward. The
+pending #PF is delivered before the intercepted instruction; a CR/MSR write
+event's intercepted write is not emulated first. Emulation actions and
+breakpoint reinjection on that reply are refused with `VERR_INVALID_PARAMETER`.
+An invalid body length or reserved field returns `VERR_INVALID_PARAMETER`;
+an out-of-range `idCpu` returns `VERR_INVALID_CPU_ID`; a vCPU not Parked or
+one with an existing pending trap returns `VERR_INVALID_STATE`. Failed
+requests leave the vCPU Parked and do not replace an existing trap.
+
+
 ## Page access restrictions
 
 `VMI_MSG_PAGE_ACCESS_SET` restricts the accesses of the vCPUs to one 4 KiB
@@ -545,3 +571,4 @@ client.
   (`VMI_MSG_PAGE_ACCESS_SET`/`GET`), the page access intercept and event
   (kind 5) on VT-x, and emulation replies: `VMIEVENTREPLY` gains `uAction`
   and `cbData` (16 bytes plus data, the 8-byte form is refused with -2).
+- Version 6: synchronous `VMI_MSG_INJECT_PAGE_FAULT` on a Parked vCPU.

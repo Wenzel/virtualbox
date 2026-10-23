@@ -57,7 +57,7 @@ RT_C_DECLS_BEGIN
 /** Protocol magic, the bytes "BVMI" on the wire. */
 #define VMI_MAGIC                   UINT32_C(0x494d5642)
 /** Protocol version.  Client and server must match exactly. */
-#define VMI_VERSION                 UINT32_C(5)
+#define VMI_VERSION                 UINT32_C(6)
 /** Maximum size of a message, header included. */
 #define VMI_MSG_SIZE_MAX            _64K
 
@@ -125,6 +125,9 @@ RT_C_DECLS_BEGIN
 #define VMI_MSG_HIDDEN_PAGE_ALLOC   UINT16_C(0x0015)
 /** Free a Hidden page. Request body: uint64_t page number. */
 #define VMI_MSG_HIDDEN_PAGE_FREE    UINT16_C(0x0016)
+/** Inject a page fault into a parked vCPU without releasing it.
+ *  Request body: VMIINJECTPAGEFAULT. Reply body: empty. */
+#define VMI_MSG_INJECT_PAGE_FAULT   UINT16_C(0x001a)
 /** @} */
 
 /** @name Message flags (VMIMSGHDR::fFlags)
@@ -203,6 +206,22 @@ typedef struct VMIVCPUREQ
     uint32_t    u32Reserved;
 } VMIVCPUREQ;
 AssertCompileSize(VMIVCPUREQ, 8);
+
+/** Request body of VMI_MSG_INJECT_PAGE_FAULT. */
+typedef struct VMIINJECTPAGEFAULT
+{
+    /** Parked vCPU ID. */
+    uint32_t    idCpu;
+    /** Reserved, zero. */
+    uint32_t    u32Reserved1;
+    /** Guest virtual fault address (CR2). */
+    uint64_t    GCPtr;
+    /** Page-fault error code, passed through verbatim. */
+    uint32_t    uErrorCode;
+    /** Reserved, zero. */
+    uint32_t    u32Reserved2;
+} VMIINJECTPAGEFAULT;
+AssertCompileSize(VMIINJECTPAGEFAULT, 24);
 
 /** Intercept and event kind: an int3 (#BP) the vCPU executes. */
 #define VMI_INTERCEPT_BREAKPOINT    UINT32_C(1)
