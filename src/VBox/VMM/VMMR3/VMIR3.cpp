@@ -337,7 +337,8 @@ static DECLCALLBACK(int) vmiR3InterceptOnEmt(PVM pVM, uint32_t uKind, uint32_t u
         case VMI_INTERCEPT_BREAKPOINT: fIsSet = pVCpu->dbgf.s.fVmiBreakpoint; break;
         case VMI_INTERCEPT_SINGLESTEP: fIsSet = pVCpu->dbgf.s.fVmiSingleStep; break;
         case VMI_INTERCEPT_CR_WRITE:   fIsSet = RT_BOOL(pVCpu->hm.s.Vmi.fCrWrites & RT_BIT_32(uReg)); break;
-        case VMI_INTERCEPT_PAGE_ACCESS: fIsSet = pVCpu->pgm.s.Vmi.fIntercept; break;
+        /* An unrestricted step lifts it for one instruction only. */
+        case VMI_INTERCEPT_PAGE_ACCESS: fIsSet = pVCpu->pgm.s.Vmi.fIntercept || pVCpu->dbgf.s.fVmiFastStepUnrestricted; break;
         case VMI_INTERCEPT_CPUID:      fIsSet = pVCpu->hm.s.Vmi.fCpuidIntercept; break;
         case VMI_INTERCEPT_DEBUG:      fIsSet = pVCpu->dbgf.s.fVmiDebug; break;
         default:
@@ -384,6 +385,7 @@ static DECLCALLBACK(int) vmiR3InterceptOnEmt(PVM pVM, uint32_t uKind, uint32_t u
             pVCpu->dbgf.s.fVmiDebug = fSet;
             break;
         case VMI_INTERCEPT_PAGE_ACCESS:
+            pVCpu->dbgf.s.fVmiFastStepUnrestricted = false;
 #ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
         {
             int rc = pgmVmiSwitchEptView(pVCpu, pVCpu->pgm.s.Vmi.idView, fSet);
@@ -672,16 +674,20 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3CompleteFastStep(PVM pVM, PVMCPU pVCpu)
     RT_NOREF(pVM);
     Assert(pVCpu->dbgf.s.fVmiFastStep);
     uint16_t const idView = pVCpu->dbgf.s.idVmiFastStepNextView;
+    bool const fIntercept = pVCpu->pgm.s.Vmi.fIntercept || pVCpu->dbgf.s.fVmiFastStepUnrestricted;
     pVCpu->dbgf.s.fVmiFastStep = false;
+    pVCpu->dbgf.s.fVmiFastStepUnrestricted = false;
     pVCpu->dbgf.s.fSingleSteppingRaw = pVCpu->dbgf.s.fVmiSingleStep;
-    pVCpu->dbgf.s.fVmiStepped = pVCpu->dbgf.s.fVmiSingleStep;
+    /* fVmiStepped stays set: a second VINF_EM_DBG_STEPPED can follow (seen after a ring-3 port
+       I/O instruction) and must not reach DBGF, which would stop the vCPU for a debugger. */
 #ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
-    int const rc = pgmVmiSwitchEptView(pVCpu, idView, pVCpu->pgm.s.Vmi.fIntercept);
+    int const rc = pgmVmiSwitchEptView(pVCpu, idView, fIntercept);
     if (RT_FAILURE(rc))
         return rc;
     ASMAtomicUoOrU64(&pVCpu->hm.s.fCtxChanged, HM_CHANGED_GUEST_CR3);
 #else
     pVCpu->pgm.s.Vmi.idView = idView;
+    pVCpu->pgm.s.Vmi.fIntercept = fIntercept;
 #endif
     return VINF_EM_RESCHEDULE;
 }
@@ -1603,8 +1609,9 @@ static bool vmiR3HandleRegs(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbBody)
 
 
 /**
- * Runs the instruction of an emulation reply on the parked EMT, once, with
- * every page access restriction ignored.
+ * Runs the instruction of an emulation reply on the parked EMT, once (a REP
+ * string instruction with all its iterations), with every page access
+ * restriction ignored.
  *
  * On failure the registers and journaled RAM writes are restored.
  *
@@ -1636,8 +1643,6 @@ static int vmiR3Emulate(PVMCPU pVCpu, uint32_t uAction, uint8_t const *pbData, u
     /*
      * Privileged, port-I/O and interrupt instructions can change device or
      * VM state that a RAM journal cannot restore after an IEM failure.
-     * IEM can stop a REP instruction after one iteration, so refuse it
-     * rather than unpark halfway through the instruction.
      */
     DISSTATE Dis;
     unsigned cbInstr = 0;
@@ -1652,9 +1657,9 @@ static int vmiR3Emulate(PVMCPU pVCpu, uint32_t uAction, uint8_t const *pbData, u
                            | DISOPTYPE_INTERRUPT | DISOPTYPE_INHIBIT_IRQS;
     if (   RT_FAILURE(rcDis)
         || !Dis.pCurInstr
-        || ((Dis.pCurInstr->fOpType & fUnsafe) && !fInt3)
-        || (Dis.x86.fPrefix & (DISPREFIX_REP | DISPREFIX_REPNE)))
+        || ((Dis.pCurInstr->fOpType & fUnsafe) && !fInt3))
         return VERR_NOT_SUPPORTED;
+    bool const fRep = RT_BOOL(Dis.x86.fPrefix & (DISPREFIX_REP | DISPREFIX_REPNE));
     PCPUMCTX pCtxSaved = (PCPUMCTX)RTMemTmpAlloc(sizeof(*pCtxSaved));
     AssertReturn(pCtxSaved, VERR_NO_TMP_MEMORY);
     *pCtxSaved = pVCpu->cpum.GstCtx;
@@ -1668,12 +1673,23 @@ static int vmiR3Emulate(PVMCPU pVCpu, uint32_t uAction, uint8_t const *pbData, u
     }
     IEMTlbInvalidateAll(pVCpu); /* Every page must be checked and bounce buffered. */
     VBOXSTRICTRC rcStrict;
-    if (uAction == VMI_EVENT_REPLY_EMULATE_INSN)
-        rcStrict = IEMExecOneWithPrefetchedByPC(pVCpu, CPUMGetGuestFlatPC(pVCpu), pbData, cbData);
-    else if (TRPMHasTrap(pVCpu))
+    if (uAction != VMI_EVENT_REPLY_EMULATE_INSN && TRPMHasTrap(pVCpu))
         rcStrict = IEMInjectTrpmEvent(pVCpu); /* The access delivered an interrupt or exception. */
     else
-        rcStrict = IEMExecOne(pVCpu);
+    {
+        /* IEM yields a REP string instruction between iterations with RIP unchanged: run the rest
+           here, so that the journal and EMULATE_NOWRITE cover every iteration.  Past the bound the
+           instruction stays interrupted between iterations, as on hardware, and the guest resumes it. */
+        uint32_t cSteps = 0;
+        do
+            rcStrict = uAction == VMI_EVENT_REPLY_EMULATE_INSN
+                     ? IEMExecOneWithPrefetchedByPC(pVCpu, GCPtrRip, pbData, cbData)
+                     : IEMExecOne(pVCpu);
+        while (   fRep
+               && rcStrict == VINF_SUCCESS
+               && CPUMGetGuestFlatPC(pVCpu) == GCPtrRip
+               && ++cSteps < _64K);
+    }
     pVCpu->pgm.s.Vmi.fEmulating = false;
     pVCpu->pgm.s.Vmi.cbReadData = 0;
     pVCpu->pgm.s.Vmi.pbReadData = NULL;
@@ -1741,12 +1757,16 @@ static DECLCALLBACK(int) vmiR3ReplyOnEmt(PVM pVM, PVMIR3 pThis, VMIEVENTREPLY co
         return VERR_INVALID_STATE;
     if (pCpu->fInjectedPf && (pReq->uAction != VMI_EVENT_REPLY_CONTINUE || pReq->fFlags))
         return VERR_INVALID_PARAMETER;
-    if (pReq->fFlags & VMI_EVENT_REPLY_F_FAST_STEP)
+    bool const fFastStep = RT_BOOL(pReq->fFlags & VMI_EVENT_REPLY_F_FAST_STEP);
+    bool const fUnrestrictedStep = RT_BOOL(pReq->fFlags & VMI_EVENT_REPLY_F_UNRESTRICTED_STEP);
+    if (fUnrestrictedStep && pCpu->uKind != VMI_INTERCEPT_PAGE_ACCESS)
+        return VERR_INVALID_PARAMETER;
+    if (fFastStep || fUnrestrictedStep)
     {
         if (   pCpu->fInjectedPf || pVCpu->dbgf.s.fVmiFastStep
             || pReq->uAction != VMI_EVENT_REPLY_CONTINUE
             || (pReq->fFlags & VMI_EVENT_REPLY_F_REINJECT)
-            || pReq->idView == VMI_MEMORY_VIEW_KEEP
+            || (fFastStep && pReq->idView == VMI_MEMORY_VIEW_KEEP)
             || (pCpu->uKind != VMI_INTERCEPT_BREAKPOINT && pCpu->uKind != VMI_INTERCEPT_PAGE_ACCESS
                 && pCpu->uKind != VMI_INTERCEPT_CR_WRITE && pCpu->uKind != VMI_INTERCEPT_MSR_WRITE)
             || pVM->dbgf.s.fAttached
@@ -1797,9 +1817,22 @@ static DECLCALLBACK(int) vmiR3ReplyOnEmt(PVM pVM, PVMIR3 pThis, VMIEVENTREPLY co
         return VERR_NOT_SUPPORTED;
 #endif
     }
-    if (pReq->fFlags & VMI_EVENT_REPLY_F_FAST_STEP)
+    if (fFastStep || fUnrestrictedStep)
     {
-        pVCpu->dbgf.s.idVmiFastStepNextView = pReq->idNextView;
+        if (fUnrestrictedStep)
+        {
+            /* The view's unwatched EPT for one instruction; VMIR3CompleteFastStep restores the intercept. */
+#ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
+            int rc = pgmVmiSwitchEptView(pVCpu, pVCpu->pgm.s.Vmi.idView, false);
+            if (RT_FAILURE(rc))
+                return rc;
+            ASMAtomicUoOrU64(&pVCpu->hm.s.fCtxChanged, HM_CHANGED_GUEST_CR3);
+#else
+            pVCpu->pgm.s.Vmi.fIntercept = false;
+#endif
+            pVCpu->dbgf.s.fVmiFastStepUnrestricted = true;
+        }
+        pVCpu->dbgf.s.idVmiFastStepNextView = fFastStep ? pReq->idNextView : pVCpu->pgm.s.Vmi.idView;
         pVCpu->dbgf.s.fVmiFastStep = true;
         pVCpu->dbgf.s.fSingleSteppingRaw = true;
         pVCpu->dbgf.s.fVmiStepped = true;
@@ -2528,7 +2561,9 @@ static bool vmiR3HandleEventReply(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
         uint8_t const *pbData = (uint8_t const *)pHdr + sizeof(*pHdr) + sizeof(Req);
         memcpy(&Req, (uint8_t const *)pHdr + sizeof(*pHdr), sizeof(Req));
         if (   (!(Req.fFlags & VMI_EVENT_REPLY_F_FAST_STEP) && Req.idNextView)
-            || (Req.fFlags & ~(VMI_EVENT_REPLY_F_REINJECT | VMI_EVENT_REPLY_F_FAST_STEP))
+            || (Req.fFlags & ~(VMI_EVENT_REPLY_F_REINJECT | VMI_EVENT_REPLY_F_FAST_STEP | VMI_EVENT_REPLY_F_UNRESTRICTED_STEP))
+            || (   (Req.fFlags & VMI_EVENT_REPLY_F_UNRESTRICTED_STEP)
+                && (Req.fFlags & (VMI_EVENT_REPLY_F_REINJECT | VMI_EVENT_REPLY_F_FAST_STEP)))
             || ((Req.fFlags & VMI_EVENT_REPLY_F_FAST_STEP)
                 && (   Req.idView == VMI_MEMORY_VIEW_KEEP
                     || Req.idNextView >= VMI_MEMORY_VIEW_MAX
@@ -2540,7 +2575,7 @@ static bool vmiR3HandleEventReply(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
                         && !(pThis->pUVM->pVM->pgm.s.bmVmiViews & RT_BIT_32(Req.idView)))))
             || Req.cbData != cbBody - sizeof(Req)
             || Req.uAction > VMI_EVENT_REPLY_EMULATE_NOWRITE
-            || ((Req.fFlags & VMI_EVENT_REPLY_F_REINJECT) && Req.uAction != VMI_EVENT_REPLY_CONTINUE)
+            || ((Req.fFlags & (VMI_EVENT_REPLY_F_REINJECT | VMI_EVENT_REPLY_F_UNRESTRICTED_STEP)) && Req.uAction != VMI_EVENT_REPLY_CONTINUE)
             || (  Req.uAction == VMI_EVENT_REPLY_EMULATE || Req.uAction == VMI_EVENT_REPLY_EMULATE_NOWRITE ? Req.cbData != 0
                 : Req.uAction == VMI_EVENT_REPLY_EMULATE_READ_DATA ? Req.cbData - 1 >= VMI_EVENT_REPLY_READ_DATA_MAX
                 : Req.uAction == VMI_EVENT_REPLY_EMULATE_INSN ? Req.cbData != VMI_EVENT_REPLY_INSN_SIZE

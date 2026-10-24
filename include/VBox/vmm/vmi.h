@@ -57,7 +57,7 @@ RT_C_DECLS_BEGIN
 /** Protocol magic, the bytes "BVMI" on the wire. */
 #define VMI_MAGIC                   UINT32_C(0x494d5642)
 /** Protocol version.  Client and server must match exactly. */
-#define VMI_VERSION                 UINT32_C(10)
+#define VMI_VERSION                 UINT32_C(11)
 /** Maximum size of a message, header included. */
 #define VMI_MSG_SIZE_MAX            _64K
 
@@ -326,6 +326,10 @@ AssertCompileSize(VMIPAGEACCESS, 24);
 #define VMI_EVENT_REPLY_F_REINJECT  UINT32_C(1)
 /** Execute one instruction in idView, then activate idNextView without reporting a step. */
 #define VMI_EVENT_REPLY_F_FAST_STEP UINT32_C(2)
+/** Execute one instruction natively with this vCPU's page access restrictions lifted, then
+ *  restore them without reporting a step (page access events, CONTINUE): the fallback when
+ *  an emulation reply is refused. */
+#define VMI_EVENT_REPLY_F_UNRESTRICTED_STEP UINT32_C(4)
 /** @name Event reply actions (VMIEVENTREPLY::uAction)
  * @{ */
 /** Continue: re-execute (breakpoint, page access) or go on (other events). */

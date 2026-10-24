@@ -1,4 +1,4 @@
-# VBoxVMI protocol, version 10
+# VBoxVMI protocol, version 11
 
 VBoxVMI is the virtual machine introspection protocol served by a VirtualBox VM
 process built with `VBOX_WITH_VMI` (see `VBoxVMI-design.md`). The C definitions
@@ -80,7 +80,7 @@ the connection stays up.
 | Offset | Size | Field        | Value |
 |-------:|-----:|--------------|-------|
 | 0      | 4    | `u32Magic`   | `0x494d5642`, the bytes `"BVMI"` |
-| 4      | 4    | `u32Version` | Protocol version of the sender, `10` |
+| 4      | 4    | `u32Version` | Protocol version of the sender, `11` |
 | 8      | 4    | `cVmiHiddenPages` | Hidden page pool size (greeting only), 0 if none |
 | 12     | 4    | `u32Reserved` | 0 |
 
@@ -456,7 +456,7 @@ followed by `cbData` bytes:
 | 0 | 4 | `idCpu` | the Parked vCPU |
 | 4 | 2 | `idView` | Memory view to activate, or `VMI_MEMORY_VIEW_KEEP` to retain the Active view |
 | 6 | 2 | `idNextView` | next Active view with `FAST_STEP`; zero otherwise |
-| 8 | 4 | `fFlags` | bit 0 `VMI_EVENT_REPLY_F_REINJECT` (breakpoint reinjection), bit 1 `VMI_EVENT_REPLY_F_FAST_STEP`; other bits 0 |
+| 8 | 4 | `fFlags` | bit 0 `VMI_EVENT_REPLY_F_REINJECT` (breakpoint reinjection), bit 1 `VMI_EVENT_REPLY_F_FAST_STEP`, bit 2 `VMI_EVENT_REPLY_F_UNRESTRICTED_STEP`; other bits 0 |
 | 12 | 4 | `uAction` | 0 `VMI_EVENT_REPLY_CONTINUE`, 1 `VMI_EVENT_REPLY_EMULATE`, 2 `VMI_EVENT_REPLY_EMULATE_READ_DATA`, 3 `VMI_EVENT_REPLY_EMULATE_INSN`, 4 `VMI_EVENT_REPLY_EMULATE_NOWRITE` |
 | 16 | 4 | `cbData` | 0 for actions 0, 1 and 4; 1 to 256 for 2; exactly 16 for 3 |
 | 20 | `cbData` | `abData` | read data (2) or instruction bytes (3) |
@@ -466,7 +466,11 @@ retried). The emulation actions run the event's instruction once through
 VirtualBox's instruction emulator (IEM) with every page access restriction
 ignored, so no second page access event occurs midway:
 
-- `EMULATE` (page access events): the instruction as it is.
+- `EMULATE` (page access events): the instruction as it is. A REP string
+  instruction runs all its remaining iterations (IEM stops between iterations,
+  the server runs it again while RIP stays on it, up to 65536 times; past that
+  it stays interrupted between iterations as after a hardware interruption, its
+  completed iterations applied, and the guest resumes it).
 - `EMULATE_NOWRITE` (page access events): the instruction runs but its RAM writes
   are discarded.
 - `EMULATE_READ_DATA` (page access events): the instruction's memory reads
@@ -485,6 +489,19 @@ single-step intercept remains armed and resumes reporting subsequent steps.
 Hardware MTF is required; unsupported events or hosts reject the reply
 without releasing the parked vCPU.
 
+`UNRESTRICTED_STEP` (page access events only) requires action `CONTINUE`; it
+cannot be combined with reinjection, `FAST_STEP` or page-fault injection. The
+event vCPU executes one instruction natively in its Active view (after
+`idView`, if any) with its page access intercept lifted, so no restriction
+applies to it, and then sets the intercept again before its following
+instruction; the step is not reported. Reads and writes are real and device
+accesses go to the devices: it is the fallback for an emulation the server
+refuses. If the instruction does not complete in that step (e.g. a REP string
+instruction stopped between iterations), its next access faults again.
+Clearing the page access intercept meanwhile keeps it clear. Hardware MTF is
+required; otherwise the reply is refused with `VERR_NOT_SUPPORTED` and the
+vCPU stays Parked.
+
 
 The server answers an emulation reply only after the vCPU ran the instruction
 (a pending event delivery the access belonged to is delivered instead). If
@@ -492,14 +509,14 @@ IEM cannot run it, `rc` is IEM's failure status (e.g.
 `VERR_IEM_INSTR_NOT_IMPLEMENTED`, -5300), and the vCPU stays Parked with its
 registers and RAM unchanged, so the client can reply again. Device/MMIO
 accesses, writes to RAM with an active WRITE handler, any access to RAM with
-an active ALL handler, port I/O, privileged, interrupt other than one-byte
-int3, and REP-prefixed instructions are refused with `VERR_NOT_SUPPORTED`
+an active ALL handler, port I/O, privileged, and interrupt other than one-byte
+int3 instructions are refused with `VERR_NOT_SUPPORTED`
 (-37) before irreversible effects; an emulated int3 with the breakpoint
 intercept set reports a breakpoint event. Read/fetch accesses to WRITE-handler RAM and all accesses to
 inactive-handler RAM can be emulated. Physical handler callbacks may change
 device or VM state that the RAM journal cannot restore on later IEM failure;
-they are never bypassed to force a successful reply. REP can otherwise finish
-only one iteration in IEM. An incomplete IEM status is reported as
+they are never bypassed to force a successful reply; reply `CONTINUE` with
+`UNRESTRICTED_STEP` instead. An incomplete IEM status is reported as
 `VERR_EM_INTERPRETER` (-1148).
 An emulated instruction with single step also set reports a single-step event
 after it. Reply body is empty. A reply while paused succeeds and the vCPU
@@ -509,7 +526,9 @@ runs at once). Errors leave the vCPU Parked:
 - `VERR_INVALID_PARAMETER` (-2): body shorter than 20 bytes, `cbData` not
   matching the body or the action, unknown action or flags, reinjection
   requested for a single-step, CR, MSR or page access event or combined with
-  an emulation action, `EMULATE`, `EMULATE_NOWRITE` or `EMULATE_READ_DATA` at an
+  an emulation action, `UNRESTRICTED_STEP` with another action, with reinjection
+  or `FAST_STEP` or at an event other than a page access, `EMULATE`,
+  `EMULATE_NOWRITE` or `EMULATE_READ_DATA` at an
   event other than a page access, `EMULATE_INSN` at an event other than a breakpoint;
 - `VERR_INVALID_CPU_ID` (-1018): unknown vCPU;
 - `VERR_INVALID_STATE` (-79): vCPU not Parked, including a second reply;
@@ -671,3 +690,7 @@ client.
 - Version 10: `VMIEVENT` gains `VMIX86REGS Regs` at offset 48 (464 bytes total),
   eliminating the separate register round trip per event; `VMIX86REGS` gains
   `msrCSTAR`, `msrSfMask`, and `msrKernelGsBase` (416 bytes total).
+- Version 11: `VMI_EVENT_REPLY_F_UNRESTRICTED_STEP` (one native instruction with
+  the vCPU's page access restrictions lifted, the fallback for a refused
+  emulation); emulation replies run REP string instructions with all their
+  iterations instead of refusing them.

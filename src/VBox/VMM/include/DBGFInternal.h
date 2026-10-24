@@ -1303,6 +1303,8 @@ typedef struct DBGFCPU
     bool                    fVmiStepped;
     /** One-shot VBoxVMI step pending on this vCPU; suppress its completion event. */
     bool                    fVmiFastStep;
+    /** The one-shot step runs with the page-access intercept lifted; set it again after. */
+    bool                    fVmiFastStepUnrestricted;
     /** View to activate after the one-shot instruction. */
     uint16_t                idVmiFastStepNextView;
 } DBGFCPU;
