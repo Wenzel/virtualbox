@@ -489,14 +489,23 @@ static int vmiR3GetViewPage(PVM pVM, RTGCPHYS GCPhys, bool fCreate, PPGMVMIPAGE 
  * The Default view's restriction lives in the per-page PGMPAGE bits (`u3VmiDeniedY`), read and
  * written from every context, same as before Memory views; other views live in the sparse
  * `VmiPages` heap table, ring-3 only (`pgmVmiGetPageAccess`, `pgmVmiGetRemap`), so ring-0 and
- * raw-mode never dereference it. Clearing the pool is deliberately coarse: view changes are
- * control-plane operations.
+ * raw-mode never dereference it.
+ *
+ * ONCE rendezvous: stops all vCPUs to update pool tracking (pgmPoolTrackUpdateGCPhys modifies
+ * shadow page tables that running vCPUs might be using). Physical handlers (PGMR3PhysRomProtect)
+ * use PGM lock alone, but those are rare initialization-time operations. VMI page access changes
+ * happen frequently during introspection; the rendezvous ensures no vCPU is mid-#PF on a page
+ * we're changing.
  */
 static DECLCALLBACK(VBOXSTRICTRC) vmiR3PageAccessSetRendezvous(PVM pVM, PVMCPU pVCpu, void *pvUser)
 {
     VMIR3PAGEACCESSSET *pReq = (VMIR3PAGEACCESSSET *)pvUser;
     PGM_LOCK_VOID(pVM);
     bool fChanged = false;
+    bool fFlushTLBs = false;
+    bool fDefaultViewSinglePage = false;
+    PPGMPAGE pPageForFlush = NULL;
+    RTGCPHYS GCPhysForFlush = NIL_RTGCPHYS;
     if (pReq->GCPhys == NIL_RTGCPHYS)
     {
         Assert(pReq->idView == VMI_MEMORY_VIEW_DEFAULT);
@@ -553,20 +562,43 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3PageAccessSetRendezvous(PVM pVM, PVMCPU p
                     ASMAtomicDecU32(&pVM->dbgf.s.cVmiIntercepts);
                 }
                 if (pReq->idView == VMI_MEMORY_VIEW_DEFAULT)
+                {
                     PGM_PAGE_SET_VMI_DENIED(pPage, fDenied);
+                    fDefaultViewSinglePage = true;
+                    pPageForFlush = pPage;
+                    GCPhysForFlush = pReq->GCPhys;
+                }
                 else
+                {
                     pVmiPage->afDenied[pReq->idView] = fDenied;
+                    pPageForFlush = pPage;
+                    GCPhysForFlush = pReq->GCPhys;
+                }
                 fChanged = true;
             }
         }
     }
     if (fChanged)
     {
-        pVM->pgm.s.cVmiPoolClears++;
-        /* TODO #14: Implement targeted invalidation to flush only affected GFN's shadow entries.
-         * For now, keep the coarse flush for correctness. */
-        pgmR3PoolClearAllRendezvous(pVM, pVCpu, NULL);
-        PGM_INVL_ALL_VCPU_TLBS(pVM);
+        /* Step 1-2: For single-page changes, use targeted flush like physical handlers */
+        if (pReq->GCPhys != NIL_RTGCPHYS)
+        {
+#ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
+            int rc2 = pgmPoolTrackUpdateGCPhys(pVM, GCPhysForFlush, pPageForFlush,
+                                               true /* fFlushPTEs */, &fFlushTLBs);
+            if (RT_FAILURE(rc2))
+                LogRel(("VMI: pgmPoolTrackUpdateGCPhys failed for GCPhys=%RGp: %Rrc\n", GCPhysForFlush, rc2));
+#endif
+        }
+        else
+        {
+            /* Bulk clear (GCPhys == NIL): clear whole pool */
+            pVM->pgm.s.cVmiPoolClears++;
+            pgmR3PoolClearAllRendezvous(pVM, pVCpu, NULL);
+            fFlushTLBs = true;
+        }
+        if (fFlushTLBs)
+            PGM_INVL_ALL_VCPU_TLBS(pVM);
         IEMTlbInvalidateAllPhysicalAllCpus(pVM, pVCpu->idCpu, IEMTLBPHYSFLUSHREASON_MISC);
     }
     PGM_UNLOCK(pVM);
@@ -2103,10 +2135,14 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3RemapRendezvous(PVM pVM, PVMCPU pVCpu, vo
     VMIR3REMAPREQ *pRemap = (VMIR3REMAPREQ *)pvUser;
     RTGCPHYS const GCPhys = pRemap->Req.idPage * GUEST_PAGE_SIZE;
     PGM_LOCK_VOID(pVM);
-    PPGMPAGE pPage;
-    pRemap->rc = vmiR3PageAccessLookup(pVM, GCPhys, &pPage);
+    PPGMPAGE pPageSrc = NULL;
+    PPGMPAGE pPageOldTarget = NULL;
+    pRemap->rc = vmiR3PageAccessLookup(pVM, GCPhys, &pPageSrc);
     if (RT_SUCCESS(pRemap->rc) && pRemap->Req.idTargetPage != VMI_REMAP_RESTORE_PAGE)
-        pRemap->rc = vmiR3PageAccessLookup(pVM, pRemap->Req.idTargetPage * GUEST_PAGE_SIZE, &pPage);
+    {
+        PPGMPAGE pPageNewTarget;
+        pRemap->rc = vmiR3PageAccessLookup(pVM, pRemap->Req.idTargetPage * GUEST_PAGE_SIZE, &pPageNewTarget);
+    }
     if (RT_SUCCESS(pRemap->rc))
     {
         PPGMVMIPAGE pVmiPage;
@@ -2115,11 +2151,32 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3RemapRendezvous(PVM pVM, PVMCPU pVCpu, vo
         if (RT_SUCCESS(pRemap->rc) && pVmiPage
             && pVmiPage->aidRemap[pRemap->Req.idView] != pRemap->Req.idTargetPage)
         {
+            uint64_t const idOldTarget = pVmiPage->aidRemap[pRemap->Req.idView];
             pVmiPage->aidRemap[pRemap->Req.idView] = pRemap->Req.idTargetPage;
-            pVM->pgm.s.cVmiPoolClears++;
-            /* TODO #14: Implement targeted invalidation */
-            pgmR3PoolClearAllRendezvous(pVM, pVCpu, NULL);
-            PGM_INVL_ALL_VCPU_TLBS(pVM);
+            /* Step 2: Targeted flush on source page and old target page */
+            bool fFlushTLBs = false;
+            if (idOldTarget != VMI_REMAP_RESTORE_PAGE)
+            {
+                int rc2 = vmiR3PageAccessLookup(pVM, idOldTarget * GUEST_PAGE_SIZE, &pPageOldTarget);
+                if (RT_SUCCESS(rc2))
+                {
+#ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
+                    rc2 = pgmPoolTrackUpdateGCPhys(pVM, idOldTarget * GUEST_PAGE_SIZE, pPageOldTarget,
+                                                   true /* fFlushPTEs */, &fFlushTLBs);
+                    if (RT_FAILURE(rc2))
+                        LogRel(("VMI: pgmPoolTrackUpdateGCPhys failed for old remap target GCPhys=%RGp: %Rrc\n",
+                                idOldTarget * GUEST_PAGE_SIZE, rc2));
+#endif
+                }
+            }
+#ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
+            int rc2 = pgmPoolTrackUpdateGCPhys(pVM, GCPhys, pPageSrc,
+                                               true /* fFlushPTEs */, &fFlushTLBs);
+            if (RT_FAILURE(rc2))
+                LogRel(("VMI: pgmPoolTrackUpdateGCPhys failed for remap source GCPhys=%RGp: %Rrc\n", GCPhys, rc2));
+#endif
+            if (fFlushTLBs)
+                PGM_INVL_ALL_VCPU_TLBS(pVM);
             IEMTlbInvalidateAllPhysicalAllCpus(pVM, pVCpu->idCpu, IEMTLBPHYSFLUSHREASON_MISC);
         }
     }
