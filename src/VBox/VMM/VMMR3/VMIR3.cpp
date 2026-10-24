@@ -242,14 +242,16 @@ static int vmiR3Send(int fd, uint32_t idReq, uint16_t uType, uint16_t fFlags, in
 
 
 /**
- * Sends a VMI_MSG_HELLO message carrying our magic and version.
+ * Sends a VMI_MSG_HELLO message carrying our magic, version and hidden page pool size.
  */
-static int vmiR3SendHello(int fd, uint32_t idReq, uint16_t fFlags, int32_t rcMsg)
+static int vmiR3SendHello(PVMIR3 pThis, uint32_t idReq, uint16_t fFlags, int32_t rcMsg)
 {
     VMIHELLO Hello;
-    Hello.u32Magic   = VMI_MAGIC;
-    Hello.u32Version = VMI_VERSION;
-    return vmiR3Send(fd, idReq, VMI_MSG_HELLO, fFlags, rcMsg, &Hello, sizeof(Hello));
+    Hello.u32Magic        = VMI_MAGIC;
+    Hello.u32Version      = VMI_VERSION;
+    Hello.cVmiHiddenPages = pThis->pUVM && pThis->pUVM->pVM ? pThis->pUVM->pVM->pgm.s.cVmiHiddenPages : 0;
+    Hello.u32Reserved     = 0;
+    return vmiR3Send(pThis->fdClient, idReq, VMI_MSG_HELLO, fFlags, rcMsg, &Hello, sizeof(Hello));
 }
 
 
@@ -732,7 +734,12 @@ static void vmiR3Accept(PVMIR3 pThis)
         rcGreeting = VERR_RESOURCE_BUSY;
     }
 
-    int rc = vmiR3SendHello(fd, 0 /*idReq*/, 0 /*fFlags*/, rcGreeting);
+    VMIHELLO Hello;
+    Hello.u32Magic        = VMI_MAGIC;
+    Hello.u32Version      = VMI_VERSION;
+    Hello.cVmiHiddenPages = pThis->pUVM && pThis->pUVM->pVM ? pThis->pUVM->pVM->pgm.s.cVmiHiddenPages : 0;
+    Hello.u32Reserved     = 0;
+    int rc = vmiR3Send(fd, 0 /*idReq*/, VMI_MSG_HELLO, 0 /*fFlags*/, rcGreeting, &Hello, sizeof(Hello));
     if (RT_SUCCESS(rc) && RT_SUCCESS(rcGreeting))
     {
         LogRel(("VMI: Client pid %d connected\n", Cred.pid));
@@ -754,10 +761,9 @@ static void vmiR3Accept(PVMIR3 pThis)
 static bool vmiR3HandleHello(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbBody)
 {
     if (pThis->fHandshaked)
-        return RT_SUCCESS(vmiR3SendHello(pThis->fdClient, pHdr->idReq, VMI_MSG_F_REPLY, VERR_WRONG_ORDER));
+        return RT_SUCCESS(vmiR3SendHello(pThis, pHdr->idReq, VMI_MSG_F_REPLY, VERR_WRONG_ORDER));
     if (cbBody != sizeof(VMIHELLO))
     {
-        LogRel(("VMI: Protocol error: hello body of %zu bytes\n", cbBody));
         return false;
     }
 
@@ -770,7 +776,7 @@ static bool vmiR3HandleHello(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbBody)
         rcReply = VERR_VERSION_MISMATCH;
     LogRel(("VMI: Handshake: client magic %#x version %u: %Rrc\n", Hello.u32Magic, Hello.u32Version, rcReply));
 
-    int rc = vmiR3SendHello(pThis->fdClient, pHdr->idReq, VMI_MSG_F_REPLY, rcReply);
+    int rc = vmiR3SendHello(pThis, pHdr->idReq, VMI_MSG_F_REPLY, rcReply);
     ASMAtomicWriteBool(&pThis->fHandshaked, RT_SUCCESS(rc) && RT_SUCCESS(rcReply));
     return pThis->fHandshaked;
 }

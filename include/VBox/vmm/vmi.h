@@ -57,7 +57,7 @@ RT_C_DECLS_BEGIN
 /** Protocol magic, the bytes "BVMI" on the wire. */
 #define VMI_MAGIC                   UINT32_C(0x494d5642)
 /** Protocol version.  Client and server must match exactly. */
-#define VMI_VERSION                 UINT32_C(8)
+#define VMI_VERSION                 UINT32_C(9)
 /** Maximum size of a message, header included. */
 #define VMI_MSG_SIZE_MAX            _64K
 
@@ -165,8 +165,12 @@ typedef struct VMIHELLO
     uint32_t    u32Magic;
     /** VMI_VERSION of the sender. */
     uint32_t    u32Version;
+    /** Hidden page pool size (VBoxInternal/VMI/HiddenPages), 0 if none. */
+    uint32_t    cVmiHiddenPages;
+    /** Reserved, MBZ. */
+    uint32_t    u32Reserved;
 } VMIHELLO;
-AssertCompileSize(VMIHELLO, 8);
+AssertCompileSize(VMIHELLO, 16);
 
 /**
  * A guest physical memory range in a VMI_MSG_PHYS_READ or
