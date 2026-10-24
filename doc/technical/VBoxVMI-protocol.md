@@ -199,16 +199,19 @@ Reply body: `VMIRAMRANGE` entries (16 bytes each), sorted by address:
 
 ## Pause and resume
 
-`VMI_MSG_PAUSE` pauses the VM and `VMI_MSG_RESUME` resumes it, with
-VirtualBox's standard suspend and resume (those of `VBoxManage controlvm
-pause`/`resume`): by the time the reply is sent, `VBoxManage showvminfo` and
-the GUI show the VM as paused or running.
+`VMI_MSG_PAUSE` pauses the VM and `VMI_MSG_RESUME` resumes it. A pause of a
+running VM first only holds every vCPU out of guest code, which takes
+microseconds; devices keep running, as with Xen's domain pause. A pause that
+lasts 100 ms becomes VirtualBox's standard suspend (the one of `VBoxManage
+controlvm pause`), which `VBoxManage showvminfo` and the GUI show as paused and
+anyone can resume. A resume ends the hold and resumes a suspended VM with
+VirtualBox's standard resume.
 
 Request body: empty. Reply body: empty.
 
 - **Synchronous.** The pause reply is sent once every vCPU has stopped
   executing guest code; the VM stays paused until a resume, from the client or
-  anyone else.
+  (once it is a suspend) anyone else.
 - **Idempotent, not counted.** Pausing a paused VM and resuming a running one
   succeed and change nothing. One resume undoes any number of pauses, whoever
   made them (the client, `VBoxManage`, the GUI).
@@ -230,10 +233,11 @@ Reply `rc`, with the connection kept:
     until it is resumed through VirtualBox);
 - another VirtualBox status if the suspend or resume itself failed.
 
-The server records which pause is the client's: a `VMI_MSG_PAUSE` that
-suspended the VM (not one that found it paused), until the VM is resumed by
-anyone, the client's `VMI_MSG_RESUME` included. On disconnect, the server
-synchronously resumes such a client-owned pause before ending the session.
+The server records which pause is the client's: a `VMI_MSG_PAUSE` that held
+the running VM (not one that found it paused), until the client's
+`VMI_MSG_RESUME`, or, once it became a suspend, until the VM is resumed by
+anyone. On disconnect, the server ends the hold or synchronously resumes such
+a client-owned suspend before ending the session.
 A pause by someone else is never resumed: this includes a VM paused before the
 client's no-op pause, and an external pause after someone resumed the client's
 pause. If power-off or destruction has already made resume impossible, cleanup

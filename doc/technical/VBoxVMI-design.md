@@ -135,17 +135,35 @@ instance is abandoned rather than hanging VM teardown.
 
 ## Pause and resume
 
-- `VMR3Suspend` and `VMR3Resume` with the user reason, called on the server
-  thread, the same calls `IConsole::Pause` and `IConsole::Resume` make. Main's
-  VM state callback (`Console::i_vmstateChangeCallback`) runs on an EMT
-  during the state change and moves the machine to `Paused` or `Running`, so
-  `VBoxManage`, the GUI and other API clients see VMI pauses like their own,
-  and can undo them. A VMI-only pause flag that Main doesn't know about was
-  rejected: the VM would look running while stopped, and a user could not
-  resume it.
-- Synchronous: both are EMT rendezvous, and `VMR3Suspend` returns after every
-  EMT has left guest code and EMT(0) has suspended the devices. The server
-  thread blocks for that time; no other request of the client is pending.
+- A pause of a running VM is a VBoxVMI hold (`vmiR3Hold`): the server thread
+  queues a request to every EMT (`vmiR3HoldOnEmt`) and replies once each has
+  started it. A held EMT waits like a parked one, serving its requests and
+  VM-wide rendezvous, so every VBoxVMI command, and VirtualBox's own suspend,
+  resume and power off, still work. A resume clears the flag and wakes each
+  EMT with an empty request (`VMR3WaitU` returns on requests only). A
+  generation number makes a late request of a hold that failed to start do
+  nothing.
+- A hold that lasts `VMI_HOLD_SUSPEND_MS` (100 ms) becomes `VMR3Suspend` with
+  the user reason, the call `IConsole::Pause` makes (`vmiR3HoldToSuspend`,
+  on the server thread's poll timeout). Main's VM state callback
+  (`Console::i_vmstateChangeCallback`) then moves the machine to `Paused`, so
+  `VBoxManage`, the GUI and other API clients see a long VMI pause like their
+  own, and can undo it. A resume is `VMR3Resume` with the user reason, as in
+  `IConsole::Resume`.
+- Why not only the suspend: `VMR3Suspend` also suspends every device
+  (`PDMR3Suspend`, the AIO manager re-creates its endpoints), about 10 ms per
+  pause on the development host. DRAKVUF pauses for each trap it adds, once
+  per syscall with the syscalls plugin's return traps, and a VM suspended for
+  46.8 s of a 60 s trace crawled (Wenzel/drakvuf#30). Xen's domain pause, which
+  DRAKVUF was written for, only stops the vCPUs. Why not only the hold: the VM
+  would look running while stopped for the whole pause, and a user could not
+  resume it. A hold doesn't stop the devices (their DMA can still change guest
+  memory, as Xen's backends can) or the virtual clock (the guest sees the time
+  of a short pause pass).
+- Synchronous: the pause reply is sent once every EMT has left guest code; a
+  suspend and resume are EMT rendezvous that return after every EMT has left
+  guest code and EMT(0) has suspended the devices. The server thread blocks
+  for that time; no other request of the client is pending.
 - Idempotent and not counted, like `IConsole` but without its "already
   paused" error: the server checks the VM state first and answers success
   without a state change when the VM already is in the target state (or reaches
@@ -176,8 +194,9 @@ instance is abandoned rather than hanging VM teardown.
   then. Accepted: the VMM has no view of Main's states, and routing pause
   through Main from the VMM would need a new callback interface.
 - The server records the pause it took for the client, exactly, for disconnect
-  safety to undo the client's pause and only it. `fPausedByClient` is set when
-  the client's pause suspended the VM (a pause that found it suspended already
+  safety to undo the client's pause and only it. A hold is always the
+  client's; only its resume and the disconnect end it. `fPausedByClient` is set
+  when the hold became a suspend (a pause that found the VM suspended already
   is not the client's) and cleared by the client's resume and at disconnect.
   A resume by anyone else ends the client's pause too, even if the VM is
   paused again afterwards: a VM state callback (`VMR3AtStateRegister`, on the
@@ -286,9 +305,15 @@ events from its own thread. Replies execute as requests on the Parked EMT,
 so register read/write, SET/CLEAR, pause/resume and replying while paused
 cannot deadlock. A reply to an unparked vCPU or reinjection on a step
 changes nothing. A reset, power-off or destruction ends the park; a pause
-followed by resume does not. Disconnect removes page restrictions, clears
-every intercept and unblocks each Parked EMT without reinjection before
-the existing pause cleanup.
+followed by resume does not. A vCPU replied to while the VM is suspended
+stays in the park loop until the resume instead of returning
+`VINF_EM_SUSPEND` to the debug loop: EM serves a pending resume rendezvous
+before acting on that status and keeps the lower one, so the EMT would go
+to the suspended state while the VM runs and wait there until the next
+request (seen as a vCPU stalled for 30 s after a DRAKVUF session ended,
+Wenzel/drakvuf#30). Disconnect removes page restrictions, clears every
+intercept and unblocks each Parked EMT without reinjection before the
+existing pause cleanup.
 
 Heavy event traffic repeatedly parks and resumes individual EMTs while peers
 continue executing. TM must resume each vCPU's TSC from its saved tick and the

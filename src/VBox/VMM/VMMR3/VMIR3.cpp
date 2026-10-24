@@ -94,6 +94,8 @@
 #define VMI_TERM_TIMEOUT_MS         15000
 /** How long the server stops accepting after running out of file descriptors. */
 #define VMI_ACCEPT_BACKOFF_MS       1000
+/** A client's pause that holds the EMTs this long becomes a VirtualBox suspend. */
+#define VMI_HOLD_SUSPEND_MS         100
 
 
 /*********************************************************************************************************************************
@@ -177,6 +179,17 @@ typedef struct VMIR3
     /** Number of resumes (VMSTATE_RESUMING) by anyone, counted by vmiR3AtState
      *  on an EMT. */
     uint32_t volatile cResumes;
+    /** Set while the client's pause holds every EMT out of guest code without
+     *  suspending the VM, see vmiR3Hold.  Changed by the server thread only. */
+    bool volatile   fHold;
+    /** Number of the current hold: a late request of an earlier one does nothing. */
+    uint32_t volatile uHoldGen;
+    /** Number of EMTs holding for the current hold. */
+    uint32_t volatile cHeld;
+    /** Signalled by each EMT starting to hold. */
+    RTSEMEVENT      hEvtHeld;
+    /** RTTimeMilliTS when the current hold started or was last checked for a suspend. */
+    uint64_t        msHoldStart;
     /** Set while vmiR3AtState is registered. */
     bool            fAtStateRegistered;
     /** RTTimeMilliTS until which accepting is suspended (out of descriptors). */
@@ -312,6 +325,132 @@ static DECLCALLBACK(int) vmiR3ResumeCheckOnEmt(PUVM pUVM, void *pvUser)
         && !VMR3TeleportedAndNotFullyResumedYet(pUVM->pVM))
         return VINF_SUCCESS;
     return VERR_CANCELLED;
+}
+
+/**
+ * Serves the calling EMT's requests and VM-wide rendezvous once, or waits for
+ * one, while the EMT stays out of guest code: parked at its event or held by
+ * the client's pause.
+ *
+ * @returns VINF_SUCCESS to go on waiting, or the status ending the wait:
+ *          VINF_EM_RESET, VINF_EM_OFF, VINF_EM_TERMINATE or a failure.
+ * @param   pVM     The cross context VM structure.
+ * @param   pVCpu   The cross context virtual CPU structure of the calling EMT.
+ */
+static int vmiR3ServeEmt(PVM pVM, PVMCPU pVCpu)
+{
+    int rc;
+    if (VM_FF_IS_SET(pVM, VM_FF_EMT_RENDEZVOUS))
+        rc = VMMR3EmtRendezvousFF(pVM, pVCpu);
+    else if (VM_FF_IS_SET(pVM, VM_FF_REQUEST) || VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_REQUEST))
+    {
+        rc = VMR3ReqProcessU(pVM->pUVM, VMCPUID_ANY, false /*fPriorityOnly*/);
+        if (rc == VINF_SUCCESS)
+            rc = VMR3ReqProcessU(pVM->pUVM, pVCpu->idCpu, false /*fPriorityOnly*/);
+    }
+    else if (VMR3GetState(pVM) >= VMSTATE_POWERING_OFF)
+        rc = VINF_EM_OFF;
+    else
+        rc = VMR3WaitU(pVCpu->pUVCpu);
+    if (   rc == VINF_EM_RESET
+        || rc == VINF_EM_OFF
+        || rc == VINF_EM_TERMINATE
+        || RT_FAILURE(rc))
+        return rc;
+    return VINF_SUCCESS;
+}
+
+
+/**
+ * Holds the calling EMT out of guest code until the client's pause ends.
+ *
+ * Queued to every EMT by vmiR3Hold.  The EMT serves its requests and VM-wide
+ * rendezvous like a parked one meanwhile, so VBoxVMI commands and VirtualBox's
+ * own suspend, resume and power off work.  The statuses those return are
+ * dropped like when parked: the VM state tells EM what to do afterwards.
+ *
+ * @returns VINF_EM_SUSPEND if the VM was suspended meanwhile, the status that
+ *          ended the hold early (see vmiR3ServeEmt), or VINF_SUCCESS.
+ * @param   pVM     The cross context VM structure.
+ * @param   pThis   The VBoxVMI server instance.
+ * @param   uGen    The hold this request is for.
+ */
+static DECLCALLBACK(int) vmiR3HoldOnEmt(PVM pVM, PVMIR3 pThis, uint32_t uGen)
+{
+    if (!ASMAtomicReadBool(&pThis->fHold) || ASMAtomicReadU32(&pThis->uHoldGen) != uGen)
+        return VINF_SUCCESS; /* A hold that failed to start. */
+    ASMAtomicIncU32(&pThis->cHeld);
+    RTSemEventSignal(pThis->hEvtHeld);
+    PVMCPU const pVCpu = VMMGetCpu(pVM);
+    while (ASMAtomicReadBool(&pThis->fHold))
+    {
+        int const rc = vmiR3ServeEmt(pVM, pVCpu);
+        if (rc != VINF_SUCCESS)
+            return rc;
+    }
+    switch (VMR3GetState(pVM))
+    {
+        case VMSTATE_SUSPENDED:
+        case VMSTATE_SUSPENDED_LS:
+        case VMSTATE_SUSPENDED_EXT_LS:
+            return VINF_EM_SUSPEND;
+        default:
+            return VINF_SUCCESS;
+    }
+}
+
+
+/** Wakes a held EMT from VMR3WaitU, which returns on a request only. */
+static DECLCALLBACK(int) vmiR3WakeOnEmt(void)
+{
+    return VINF_SUCCESS;
+}
+
+
+/**
+ * Ends the client's hold: the EMTs go back to guest code.
+ */
+static void vmiR3Unhold(PVMIR3 pThis)
+{
+    ASMAtomicWriteBool(&pThis->fHold, false);
+    for (VMCPUID idCpu = 0; idCpu < pThis->pUVM->cCpus; idCpu++)
+    {
+        int rc = VMR3ReqCallNoWaitU(pThis->pUVM, idCpu, (PFNRT)vmiR3WakeOnEmt, 0);
+        if (RT_FAILURE(rc))
+            LogRel(("VMI: Cannot wake vCPU %u after a pause: %Rrc\n", idCpu, rc));
+    }
+}
+
+
+/**
+ * Pauses the running VM for the client by holding every EMT out of guest code,
+ * without VirtualBox's suspend: that suspends the devices too and costs about
+ * 10 ms per pause, so a pause per DRAKVUF trap made the guest crawl.  The
+ * server thread turns a hold that lasts into a suspend, see vmiR3HoldToSuspend.
+ *
+ * @returns VBox status code; VINF_SUCCESS once every EMT holds.
+ */
+static int vmiR3Hold(PVMIR3 pThis)
+{
+    PUVM const pUVM = pThis->pUVM;
+    uint32_t const uGen = ASMAtomicIncU32(&pThis->uHoldGen);
+    ASMAtomicWriteU32(&pThis->cHeld, 0);
+    ASMAtomicWriteBool(&pThis->fHold, true);
+    int rc = VINF_SUCCESS;
+    for (VMCPUID idCpu = 0; idCpu < pUVM->cCpus && RT_SUCCESS(rc); idCpu++)
+        rc = VMR3ReqCallNoWaitU(pUVM, idCpu, (PFNRT)vmiR3HoldOnEmt, 3, pUVM->pVM, pThis, uGen);
+    while (RT_SUCCESS(rc) && ASMAtomicReadU32(&pThis->cHeld) < pUVM->cCpus)
+    {
+        if (VMR3GetStateU(pUVM) >= VMSTATE_POWERING_OFF)
+            rc = VERR_VM_INVALID_VM_STATE;
+        else
+            RTSemEventWait(pThis->hEvtHeld, 100 /*ms, to check the state*/);
+    }
+    if (RT_FAILURE(rc))
+        vmiR3Unhold(pThis);
+    else
+        pThis->msHoldStart = RTTimeMilliTS();
+    return rc;
 }
 
 #ifdef VBOX_VMM_TARGET_X86
@@ -729,6 +868,8 @@ static void vmiR3CleanupSession(PVMIR3 pThis)
     pThis->cEvents = 0;
     pThis->iEventRead = pThis->iEventWrite;
     RTSemFastMutexRelease(pThis->hMtxEvents);
+    if (pThis->fHold)
+        vmiR3Unhold(pThis);
     if (vmiR3IsPausedByClient(pThis))
     {
         VMIR3RESUMECHECK Check;
@@ -1164,16 +1305,46 @@ static int vmiR3CheckPauseResume(PUVM pUVM, bool fPause, bool *pfDone)
 
 
 /**
+ * Turns the client's hold into VirtualBox's standard suspend once it lasted
+ * VMI_HOLD_SUSPEND_MS, so that a long pause shows in Main like IConsole::Pause
+ * and users can resume it.  The suspend is the client's pause from then on
+ * (fPausedByClient).  A VM that isn't running (suspended by someone else,
+ * saving, ...) stays held, and the server thread tries again later.
+ */
+static void vmiR3HoldToSuspend(PVMIR3 pThis)
+{
+    PUVM const pUVM  = pThis->pUVM;
+    bool       fDone = false;
+    if (RT_SUCCESS(vmiR3CheckPauseResume(pUVM, true /*fPause*/, &fDone)) && !fDone)
+    {
+        /* Read before suspending: a resume between this and the suspend can only
+           make the pause look like someone else's, never the reverse. */
+        uint32_t const cResumes = ASMAtomicReadU32(&pThis->cResumes);
+        int const rc = VMR3Suspend(pUVM, VMSUSPENDREASON_USER);
+        Log(("VMI: Suspending the VM held for the client: %Rrc\n", rc));
+        if (RT_SUCCESS(rc))
+        {
+            pThis->fPausedByClient = true;
+            pThis->cResumesAtPause = cResumes;
+            vmiR3Unhold(pThis); /* The EMTs see the suspended state. */
+            return;
+        }
+    }
+    pThis->msHoldStart = RTTimeMilliTS();
+}
+
+
+/**
  * Handles VMI_MSG_PAUSE and VMI_MSG_RESUME requests.
  *
- * VirtualBox's standard suspend and resume, as IConsole::Pause and
- * IConsole::Resume do it, so Main reports the VM as paused or running by the
- * time the reply is sent.  Synchronous: VMR3Suspend returns once every EMT has
- * stopped executing guest code.  Idempotent: pausing a suspended VM and
- * resuming a running one succeed and do nothing, so one resume undoes any
- * number of pauses, whoever made them.
+ * A pause of the running VM holds every EMT out of guest code (vmiR3Hold),
+ * which becomes VirtualBox's standard suspend if it lasts (vmiR3HoldToSuspend).
+ * A resume ends the hold and resumes a suspended VM, as IConsole::Resume does.
+ * Synchronous: the pause reply is sent once every EMT stopped executing guest
+ * code.  Idempotent: pausing a paused VM and resuming a running one succeed
+ * and do nothing, so one resume undoes any number of pauses, whoever made them.
  *
- * Runs on the server thread, which waits for the EMT rendezvous.
+ * Runs on the server thread, which waits for the EMTs.
  *
  * @returns false if the client must be disconnected.
  */
@@ -1182,22 +1353,21 @@ static bool vmiR3HandlePauseResume(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t c
     PUVM       pUVM   = pThis->pUVM;
     bool const fPause = pHdr->uType == VMI_MSG_PAUSE;
     bool       fDone  = false;
-    int rc = cbBody ? VERR_INVALID_PARAMETER : vmiR3CheckPauseResume(pUVM, fPause, &fDone);
+    int rc = cbBody ? VERR_INVALID_PARAMETER : VINF_SUCCESS;
+    if (RT_SUCCESS(rc) && pThis->fHold)
+    {
+        if (fPause)
+            fDone = true;
+        else
+            vmiR3Unhold(pThis); /* Then resumes a suspend someone made meanwhile. */
+    }
+    if (RT_SUCCESS(rc) && !fDone)
+        rc = vmiR3CheckPauseResume(pUVM, fPause, &fDone);
     if (RT_SUCCESS(rc) && !fDone)
     {
-        /* Read before suspending: a resume between this and the suspend can only
-           make the pause look like someone else's, never the reverse. */
-        uint32_t const cResumes = ASMAtomicReadU32(&pThis->cResumes);
-        rc = fPause ? VMR3Suspend(pUVM, VMSUSPENDREASON_USER) : VMR3Resume(pUVM, VMRESUMEREASON_USER);
+        rc = fPause ? vmiR3Hold(pThis) : VMR3Resume(pUVM, VMRESUMEREASON_USER);
         if (RT_SUCCESS(rc))
-        {
             rc = VINF_SUCCESS; /* Not the EM scheduling status. */
-            if (fPause)
-            {
-                pThis->fPausedByClient = true;
-                pThis->cResumesAtPause = cResumes;
-            }
-        }
         else
         {
             /* Someone else may have paused or resumed it meanwhile. */
@@ -1205,7 +1375,7 @@ static bool vmiR3HandlePauseResume(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t c
             if (RT_FAILURE(rc2) || fDone)
                 rc = rc2;
         }
-        Log(("VMI: %s the VM for the client: %Rrc\n", fPause ? "Suspending" : "Resuming", rc));
+        Log(("VMI: %s the VM for the client: %Rrc\n", fPause ? "Holding" : "Resuming", rc));
     }
     if (RT_SUCCESS(rc) && !fPause)
         pThis->fPausedByClient = false;
@@ -1864,13 +2034,13 @@ static void vmiR3Wakeup(PVMIR3 pThis)
  *
  * Called by EM's debug loop on the event's EMT.  The parked EMT still serves
  * its own requests and VM-wide rendezvous (pause and resume included, the vCPU
- * staying parked), until the reply, the end of the session or VM termination.
+ * staying parked), until the reply, the end of the session or VM termination,
+ * and until the VM runs again if it was suspended meanwhile.
  *
- * @returns Strict VBox status code for EM: VINF_EM_RESCHEDULE or
- *          VINF_EM_SUSPEND to continue, VINF_EM_DBG_STEPPED after a CR or MSR
- *          write or an emulation reply executed while single stepping, or the
- *          status ending the park (VINF_EM_OFF, VINF_EM_RESET,
- *          VINF_EM_TERMINATE, failure).
+ * @returns Strict VBox status code for EM: VINF_EM_RESCHEDULE to continue,
+ *          VINF_EM_DBG_STEPPED after a CR or MSR write or an emulation reply
+ *          executed while single stepping, or the status ending the park
+ *          (VINF_EM_OFF, VINF_EM_RESET, VINF_EM_TERMINATE, failure).
  * @param   pVM     The cross context VM structure.
  * @param   pVCpu   The cross context virtual CPU structure of the calling EMT.
  * @param   uKind   The event kind, VMI_INTERCEPT_XXX.  For CR and MSR writes the
@@ -1979,30 +2149,15 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
     RTSemFastMutexRelease(pThis->hMtxEvents);
     vmiR3Wakeup(pThis);
 
-    /* A write waits for the resume too: it must not execute while the VM is paused. */
+    /* Suspended meanwhile, live save or snapshot included: wait for the resume, the write
+       must not execute while the VM is paused.  Returning VINF_EM_SUSPEND to the debug loop
+       instead would lose against a resume EM serves before acting on it (emR3ForcedActions
+       keeps the lower status), leaving the EMT outside EM while the VM runs. */
     while (   pThis->paCpus[idCpu].fParked
-           || (fWrite && VMR3GetState(pVM) >= VMSTATE_SUSPENDED && VMR3GetState(pVM) <= VMSTATE_SUSPENDED_EXT_LS))
+           || (VMR3GetState(pVM) >= VMSTATE_SUSPENDED && VMR3GetState(pVM) <= VMSTATE_SUSPENDED_EXT_LS))
     {
-        if (VM_FF_IS_SET(pVM, VM_FF_EMT_RENDEZVOUS))
-            rc = VMMR3EmtRendezvousFF(pVM, pVCpu);
-        else if (VM_FF_IS_SET(pVM, VM_FF_REQUEST) || VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_REQUEST))
-        {
-            rc = VMR3ReqProcessU(pVM->pUVM, VMCPUID_ANY, false /*fPriorityOnly*/);
-            if (rc == VINF_SUCCESS)
-                rc = VMR3ReqProcessU(pVM->pUVM, idCpu, false /*fPriorityOnly*/);
-        }
-        else if (VMR3GetState(pVM) >= VMSTATE_POWERING_OFF)
-            rc = VINF_EM_OFF;
-        else
-        {
-            rc = VMR3WaitU(pVCpu->pUVCpu);
-            if (RT_SUCCESS(rc))
-                continue;
-        }
-        if (   rc == VINF_EM_RESET
-            || rc == VINF_EM_OFF
-            || rc == VINF_EM_TERMINATE
-            || RT_FAILURE(rc))
+        rc = vmiR3ServeEmt(pVM, pVCpu);
+        if (rc != VINF_SUCCESS)
         {
             pThis->paCpus[idCpu].fParked = false;
             return rc;
@@ -2089,16 +2244,7 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
     }
 
 #endif /* VBOX_VMM_TARGET_X86 */
-    /* Suspended meanwhile, live save or snapshot included: the vCPU continues on resume. */
-    switch (VMR3GetState(pVM))
-    {
-        case VMSTATE_SUSPENDED:
-        case VMSTATE_SUSPENDED_LS:
-        case VMSTATE_SUSPENDED_EXT_LS:
-            return VINF_EM_SUSPEND;
-        default:
-            return VINF_EM_RESCHEDULE;
-    }
+    return VINF_EM_RESCHEDULE;
 }
 
 
@@ -2722,6 +2868,16 @@ static DECLCALLBACK(int) vmiR3Thread(RTTHREAD hThreadSelf, void *pvUser)
             else
                 pThis->msAcceptResume = 0;
         }
+        if (pThis->fHold && RTTimeMilliTS() - pThis->msHoldStart >= VMI_HOLD_SUSPEND_MS)
+            vmiR3HoldToSuspend(pThis);
+        if (pThis->fHold)
+        {
+            uint64_t const msDue = pThis->msHoldStart + VMI_HOLD_SUSPEND_MS;
+            uint64_t const msNow = RTTimeMilliTS();
+            int const cMsHold = msNow < msDue ? (int)(msDue - msNow) : 0;
+            if (cMsTimeout < 0 || cMsHold < cMsTimeout)
+                cMsTimeout = cMsHold;
+        }
 
         struct pollfd aFds[3];
         aFds[0].fd = pThis->afdWakeup[0];
@@ -2920,6 +3076,7 @@ VMMR3_INT_DECL(int) VMIR3Create(PUVM pUVM, void **ppvVmi)
     pThis->fdClient     = -1;
     pThis->hMtxClient   = NIL_RTSEMFASTMUTEX;
     pThis->hMtxEvents   = NIL_RTSEMFASTMUTEX;
+    pThis->hEvtHeld     = NIL_RTSEMEVENT;
     pThis->afdWakeup[0] = -1;
     pThis->afdWakeup[1] = -1;
 
@@ -2931,6 +3088,8 @@ VMMR3_INT_DECL(int) VMIR3Create(PUVM pUVM, void **ppvVmi)
         rc = RTSemFastMutexCreate(&pThis->hMtxClient);
     if (RT_SUCCESS(rc))
         rc = RTSemFastMutexCreate(&pThis->hMtxEvents);
+    if (RT_SUCCESS(rc))
+        rc = RTSemEventCreate(&pThis->hEvtHeld);
     if (RT_SUCCESS(rc))
     {
         pThis->paEvents = (VMIEVENT *)RTMemAllocZ(pUVM->cCpus * sizeof(*pThis->paEvents));
@@ -3046,6 +3205,7 @@ VMMR3_INT_DECL(void) VMIR3Terminate(PUVM pUVM, void *pvVmi)
     RTSemFastMutexDestroy(pThis->hMtxClient);
     if (pThis->hMtxEvents != NIL_RTSEMFASTMUTEX)
         RTSemFastMutexDestroy(pThis->hMtxEvents);
+    RTSemEventDestroy(pThis->hEvtHeld);
     RTMemFree(pThis->paEvents);
     RTMemFree(pThis->paCpus);
     RTMemFree(pThis->pbHiddenAllocated);
