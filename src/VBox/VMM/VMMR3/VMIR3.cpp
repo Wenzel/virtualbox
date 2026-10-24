@@ -1089,17 +1089,23 @@ static bool vmiR3HandleRamRanges(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbB
     }
     if (RT_SUCCESS(rc))
     {
-        /* PGM lists them from the highest address down. */
+        /* PGM lists them from the highest address down, and merges the Hidden pages' range,
+           the highest one, into the RAM range right below it: cut it off. */
+        RTGCPHYS const GCPhysHidden = pThis->pUVM->pVM->pgm.s.cVmiHiddenPages
+                                    ? pThis->pUVM->pVM->pgm.s.GCPhysVmiHidden : NIL_RTGCPHYS;
         uint64_t cReplyRanges = 0;
         for (uint64_t i = 0; i < pList->cRanges; i++)
         {
             PGMPHYSRANGE const *pSrc = &pList->aRanges[pList->cRanges - 1 - i];
-            if (   pThis->pUVM->pVM->pgm.s.cVmiHiddenPages
-                && pSrc->GCPhysStart == pThis->pUVM->pVM->pgm.s.GCPhysVmiHidden)
-                continue;
             VMIRAMRANGE Range;
             Range.GCPhysFirst = pSrc->GCPhysStart;
             Range.GCPhysLast  = pSrc->GCPhysStart + (pSrc->cPages << GUEST_PAGE_SHIFT) - 1;
+            if (GCPhysHidden >= Range.GCPhysFirst && GCPhysHidden <= Range.GCPhysLast)
+            {
+                if (GCPhysHidden == Range.GCPhysFirst)
+                    continue;
+                Range.GCPhysLast = GCPhysHidden - 1;
+            }
             memcpy(&pThis->abReply[cReplyRanges++ * sizeof(Range)], &Range, sizeof(Range));
         }
         cbReply = cReplyRanges * sizeof(VMIRAMRANGE);
