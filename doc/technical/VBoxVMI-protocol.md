@@ -1,4 +1,4 @@
-# VBoxVMI protocol, version 8
+# VBoxVMI protocol, version 10
 
 VBoxVMI is the virtual machine introspection protocol served by a VirtualBox VM
 process built with `VBOX_WITH_VMI` (see `VBoxVMI-design.md`). The C definitions
@@ -62,19 +62,27 @@ connection. An event has `fFlags` and `rc` zero.
 | `0x000d` | `VMI_MSG_EVENT` | `VMIEVENT` (server to client only) | 2 |
 | `0x000e` | `VMI_MSG_PAGE_ACCESS_SET` | `VMIPAGEACCESS` | 2 |
 | `0x000f` | `VMI_MSG_PAGE_ACCESS_GET` | `VMIPAGEACCESS` | 2 |
-| `0x001a` | `VMI_MSG_INJECT_PAGE_FAULT` | `VMIINJECTPAGEFAULT` | 6 |
+| `0x0010` | `VMI_MSG_MEMORY_VIEWS` | see Memory views | 9 |
+| `0x0011` | `VMI_MSG_MEMORY_VIEW_CREATE` | see Memory views | 9 |
+| `0x0012` | `VMI_MSG_MEMORY_VIEW_DESTROY` | see Memory views | 9 |
+| `0x0013` | `VMI_MSG_MEMORY_VIEW_SWITCH` | see Memory views | 9 |
+| `0x0014` | `VMI_MSG_MEMORY_VIEW_REMAP` | see Memory views | 9 |
+| `0x0015` | `VMI_MSG_HIDDEN_PAGE_ALLOC` | see Hidden pages | 9 |
+| `0x0016` | `VMI_MSG_HIDDEN_PAGE_FREE` | see Hidden pages | 9 |
 
 Any other type is answered with `VERR_NOT_SUPPORTED` (-37) and an empty body;
 the connection stays up.
 
 ## Handshake
 
-`VMIHELLO` body (8 bytes):
+`VMIHELLO` body (16 bytes):
 
 | Offset | Size | Field        | Value |
 |-------:|-----:|--------------|-------|
 | 0      | 4    | `u32Magic`   | `0x494d5642`, the bytes `"BVMI"` |
-| 4      | 4    | `u32Version` | Protocol version of the sender, `6` |
+| 4      | 4    | `u32Version` | Protocol version of the sender, `10` |
+| 8      | 4    | `cVmiHiddenPages` | Hidden page pool size (greeting only), 0 if none |
+| 12     | 4    | `u32Reserved` | 0 |
 
 1. **Greeting.** Right after accepting, the server sends `VMI_MSG_HELLO` with
    `idReq` 0, `fFlags` 0, its own magic and version, and `rc`:
@@ -251,7 +259,7 @@ Reply body (4 bytes):
 x86 vCPU, all of them in one request (`VMIX86REGS`, below).
 
 Request body: `VMIVCPUREQ` (8 bytes), followed for `VMI_MSG_REGS_WRITE` by a
-`VMIX86REGS` (400 bytes in all):
+`VMIX86REGS` (408 bytes in all):
 
 | Offset | Size | Field         | Meaning |
 |-------:|-----:|---------------|---------|
@@ -260,7 +268,7 @@ Request body: `VMIVCPUREQ` (8 bytes), followed for `VMI_MSG_REGS_WRITE` by a
 
 Reply body: `VMIX86REGS` for `VMI_MSG_REGS_READ`, empty for `VMI_MSG_REGS_WRITE`.
 
-`VMIX86REGS` (392 bytes), every field a little endian `uint64_t` unless noted:
+`VMIX86REGS` (416 bytes), every field a little endian `uint64_t` unless noted:
 
 | Offset | Size | Field | Meaning |
 |-------:|-----:|-------|---------|
@@ -278,9 +286,12 @@ Reply body: `VMIX86REGS` for `VMI_MSG_REGS_READ`, empty for `VMI_MSG_REGS_WRITE`
 | 208    | 8    | `msrSysEnterEsp` | MSR `0x175` |
 | 216    | 8    | `msrSysEnterEip` | MSR `0x176` |
 | 224    | 8    | `msrApicBase` | MSR `0x1b` |
-| 232    | 128  | `es`, `cs`, `ss`, `ds`, `fs`, `gs`, `ldtr`, `tr` | `VMIX86SEG` each |
-| 360    | 16   | `gdtr` | `VMIX86DTR` |
-| 376    | 16   | `idtr` | `VMIX86DTR` |
+| 232    | 8    | `msrCSTAR` | MSR `0xc0000083` |
+| 240    | 8    | `msrSfMask` | MSR `0xc0000084`, `SF_MASK` |
+| 248    | 8    | `msrKernelGsBase` | MSR `0xc0000102`, `KERNEL_GS_BASE` (shadow GS) |
+| 256    | 128  | `es`, `cs`, `ss`, `ds`, `fs`, `gs`, `ldtr`, `tr` | `VMIX86SEG` each |
+| 384    | 16   | `gdtr` | `VMIX86DTR` |
+| 400    | 16   | `idtr` | `VMIX86DTR` |
 
 `VMIX86SEG` (16 bytes): `u64Base` (8), `u32Limit` (4, in bytes, granularity
 applied), `Sel` (2, the selector), `u16Reserved` (2, 0). `VMIX86DTR` (16 bytes):
@@ -344,6 +355,7 @@ The kinds:
 | 4 | `VMI_INTERCEPT_MSR_WRITE` | MSR index, any `u32` |
 | 5 | `VMI_INTERCEPT_PAGE_ACCESS` (see Page access restrictions) | 0 |
 | 6 | `VMI_INTERCEPT_CPUID` | 0 |
+| 7 | `VMI_INTERCEPT_DEBUG` (#DB exception) | 0 |
 
 Each (vCPU, kind, `uReg`) is a separate intercept. Their replies have empty
 bodies. Setting an already-set intercept or clearing an unset intercept
@@ -372,12 +384,13 @@ itself uses. CPUID already exits on VT-x; only the vCPU with its CPUID intercept
 set reports an event.
 
 `VMI_MSG_EVENT` is unsolicited from server to client: header `idReq` 0,
-`fFlags` 0, `rc` 0; body `VMIEVENT` is 48 bytes for every kind: `u32 idCpu`
+`fFlags` 0, `rc` 0; body `VMIEVENT` is 464 bytes: `u32 idCpu`
 at 0, `u16 idView` at 4, reserved `u16` at 6, `u32 uKind` at 8, reserved
 `u32` at 12, `u64 GCPhys` at 16, `u32 cbInstr` at 24, `u32 uReg` at 28,
-`u64 uOld` at 32 and `u64 uNew` at 40. Events from different vCPUs are
-sent in occurrence order. Each vCPU has at most one outstanding event; the
-others continue executing.
+`u64 uOld` (or `GCPtr` for page access) at 32, `u64 uNew` at 40, and
+`VMIX86REGS Regs` at 48 (protocol v10+: the vCPU's full register snapshot).
+Events from different vCPUs are sent in occurrence order. Each vCPU has at most
+one outstanding event; the others continue executing.
 
 - Breakpoint event (kind 1): `GCPhys` is the guest-physical address of the
   one-byte int3, and `cbInstr` is 1. RIP is at the int3. A reply without
@@ -416,6 +429,9 @@ others continue executing.
   different RIP (such as DRAKVUF's callback) keeps that RIP; CPUID is
   never executed again on the reply. Register changes by the client are
   preserved. With single-step enabled the next event follows CPUID.
+- Debug exception event (kind 7): a #DB exception reported before reinjection.
+  `uReg` carries DR6; `GCPhys`, `cbInstr`, `uOld`, and `uNew` are zero. The reply
+  determines whether the exception is reinjected. VT-x only.
 
 CR and MSR write events are reported before the write takes effect, with RIP
 at the `MOV CRn` or `WRMSR`. After a reply the instruction executes once,
@@ -538,8 +554,9 @@ replace an existing trap.
 
 `VMI_MSG_PAGE_ACCESS_SET` restricts the accesses of the vCPUs to one 4 KiB
 guest RAM page, for the whole VM; `VMI_MSG_PAGE_ACCESS_GET` returns a page's
-restriction. Request body `VMIPAGEACCESS` (16 bytes): `u64 GCPhys` at 0 (any
-address in the page), `u32 fAccess` at 8 and a reserved `u32` at 12 that must
+restriction. Request body `VMIPAGEACCESS` (24 bytes): `u16 idView` at 0 (Memory
+view), reserved `u16` at 2, reserved `u32` at 4, `u64 GCPhys` at 8 (any
+address in the page), `u32 fAccess` at 16 and a reserved `u32` at 20 that must
 be zero. `fAccess` is the *allowed* access (as on KVM): bit 0 read
 (`VMI_PAGE_ACCESS_R`), bit 1 write (`VMI_PAGE_ACCESS_W`), bit 2 execute
 (`VMI_PAGE_ACCESS_X`); 7 removes the restriction. GET takes `fAccess` 0 and
@@ -577,6 +594,47 @@ While any restriction exists the VirtualBox debugger cannot attach
 (`VERR_DBGF_VMI_INTERCEPTS_ACTIVE`, -1242). Restricting a page inside a
 large page splits it into 4 KiB pages; every denied access costs a VM exit.
 
+## Memory views
+
+`VMI_MSG_MEMORY_VIEWS` enables or disables Memory views for the VM. Request body:
+one `u32` boolean (1 enable, 0 disable). Reply body: empty. Every vCPU starts in
+the Default view (`VMI_MEMORY_VIEW_DEFAULT`, 0). Enabling fails while the debugger
+is attached (like an intercept). Disabling switches every vCPU back to Default,
+destroys every other view and lifts every restriction.
+
+`VMI_MSG_MEMORY_VIEW_CREATE` allocates a view. Request body: empty. Reply body:
+one `u16`, the allocated view number (1 to 15). Fails with `VERR_OUT_OF_RESOURCES`
+when 16 views exist (including the Default view).
+
+`VMI_MSG_MEMORY_VIEW_DESTROY` frees a view. Request body: `VMIVIEWREQ` (8 bytes):
+`u16 idView` at 0, reserved `u16` at 2, reserved `u32` at 4. Reply body: empty.
+Fails with `VERR_INVALID_STATE` if the view is some vCPU's Active view.
+
+`VMI_MSG_MEMORY_VIEW_SWITCH` moves every vCPU to a view. Request body: `VMIVIEWREQ`.
+Reply body: empty. This is an EMT rendezvous. Individual vCPU switches are done via
+event replies (`VMIEVENTREPLY::idView`).
+
+`VMI_MSG_MEMORY_VIEW_REMAP` sets or restores a Remap in a view. Request body:
+`VMIREMAP` (24 bytes): `u16 idView` at 0, reserved `u16` at 2, reserved `u32` at 4,
+`u64 idPage` at 8 (source page number, not a byte address), `u64 idTargetPage` at 16
+(target page number). Reply body: empty. `idTargetPage` of `VMI_REMAP_RESTORE_PAGE`
+(`UINT64_MAX`) restores the source page. A Remap makes `idPage` show the contents of
+`idTargetPage` in `idView` only; the Default view is unaffected. Remaps are not
+available in the Default view (fails with `VERR_INVALID_PARAMETER`). Each view has
+its own page-access restrictions and Remaps. The client's own physical reads and
+writes always use the Default view.
+
+## Hidden pages
+
+`VMI_MSG_HIDDEN_PAGE_ALLOC` allocates a Hidden page from a pool reserved at VM
+creation (`VBoxInternal/VMI/HiddenPages`, a page count, default 0). Request body:
+empty. Reply body: one `u64`, the allocated page number. Hidden pages are visible
+only through Remaps, absent from the RAM ranges VBoxVMI reports. Fails with
+`VERR_OUT_OF_RESOURCES` when the pool is exhausted.
+
+`VMI_MSG_HIDDEN_PAGE_FREE` frees a Hidden page. Request body: one `u64`, the page
+number. Reply body: empty.
+
 ## Disconnecting
 
 Either side may close the socket at any time. The server then accepts the next
@@ -604,3 +662,12 @@ client.
 - Version 8: `VMI_EVENT_REPLY_F_FAST_STEP` uses the reply's offset 6 as
   `idNextView`, allowing an automatic per-vCPU view transition after one
   instruction with no single-step event.
+- Version 7: Debug exception intercept and event (kind 7), with DR6 in `uReg`.
+- Version 9: Memory views (`VMI_MSG_MEMORY_VIEWS`, `MEMORY_VIEW_CREATE`,
+  `MEMORY_VIEW_DESTROY`, `MEMORY_VIEW_SWITCH`, `MEMORY_VIEW_REMAP`); Hidden pages
+  (`VMI_MSG_HIDDEN_PAGE_ALLOC`, `HIDDEN_PAGE_FREE`); `VMIPAGEACCESS` gains `idView`
+  (24 bytes); `VMIEVENTREPLY` gains `idNextView` (20 bytes); `VMI_EVENT_REPLY_EMULATE_NOWRITE`;
+  `VMIHELLO` gains `cVmiHiddenPages` (16 bytes); events carry the vCPU's Active view.
+- Version 10: `VMIEVENT` gains `VMIX86REGS Regs` at offset 48 (464 bytes total),
+  eliminating the separate register round trip per event; `VMIX86REGS` gains
+  `msrCSTAR`, `msrSfMask`, and `msrKernelGsBase` (416 bytes total).

@@ -446,6 +446,53 @@ complete only one iteration, which would unpark midway through the instruction.
 These refusals return `VERR_NOT_SUPPORTED` with the vCPU parked. Restrictions
 still SET/GET and trap on every RAM page regardless of handler type.
 
+## Memory views
+
+Memory views allow each vCPU to run in a separate memory space with its own Remaps
+and page-access restrictions. The Default view (id 0) is the normal VM memory; up to
+15 additional views can be created. Each view is implemented as a separate EPT root
+tree pair (restricted/unrestricted, keyed by the page-access intercept flag).
+
+Views are enabled VM-wide via `VMI_MSG_MEMORY_VIEWS`. Each vCPU tracks its Active view
+in `VMCPU::vmi.idActiveView`; switching a vCPU's view replaces its EPT root on that EMT
+and flags the VMCS EPTP for re-export. All-vCPU switches are an EMT rendezvous.
+Per-vCPU switches happen at event replies via `VMIEVENTREPLY::idView`; the fast-step
+flag (`VMI_EVENT_REPLY_F_FAST_STEP`) executes one instruction in the immediate view,
+then activates `idNextView` without reporting a step event.
+
+For the Default view, page-access restrictions use the denied bits in `PGMPAGE` as
+before, shared across all vCPUs in that view. For non-Default views, restrictions and
+Remaps live in a per-view ring-3 table (`VmiPages`, sparse by guest-physical page).
+Ring-0 cannot dereference this table, so every EPT exit in a non-Default view hands
+control to ring-3. Ring-3 syncs the view's EPT page table (Remaps and restrictions
+applied, 4K entries only) when the view allows the access, and the vCPU resumes in
+hardware; a restricted access is emulated by IEM.
+
+Originally (ADR-0008, before VirtualBox commit `5656fb6`), non-Default views ran every
+instruction through IEM. The current implementation syncs EPT entries on-demand in ring-3
+and executes allowed accesses in hardware, making views fast enough for production use.
+
+IEM applies the Active view's Remaps and restrictions when it emulates an instruction:
+`PGMPhysIemGCPhys2Ptr` checks the view-specific table and reports page-access events for
+restricted accesses.
+
+## Hidden pages
+
+Hidden pages are allocated from a pool reserved at VM creation
+(`VBoxInternal/VMI/HiddenPages`, a page count, default 0). They are backed by RAM but
+absent from the guest's RAM ranges and invisible in the Default view. They exist solely
+as Remap targets: a view can remap a visible page to a Hidden page, making the Hidden
+page's content visible only in that view.
+
+The pool is sized at cold boot and cannot be changed without invalidating saved states
+and snapshots. Pages are allocated via `VMI_MSG_HIDDEN_PAGE_ALLOC` (returns page number)
+and freed via `VMI_MSG_HIDDEN_PAGE_FREE`. The server tracks allocated pages and returns
+`VERR_OUT_OF_RESOURCES` when the pool is exhausted.
+
+A common use case: stealth breakpoints. Remap the int3's page to a Hidden page holding
+the patched byte in a non-Default view, so the Default view (and the client's own
+physical reads) keep seeing the original byte.
+
 ## Security
 
 - The socket file is 0600 from its creation: Linux creates it with the mode
