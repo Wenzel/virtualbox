@@ -57,7 +57,7 @@ RT_C_DECLS_BEGIN
 /** Protocol magic, the bytes "BVMI" on the wire. */
 #define VMI_MAGIC                   UINT32_C(0x494d5642)
 /** Protocol version.  Client and server must match exactly. */
-#define VMI_VERSION                 UINT32_C(9)
+#define VMI_VERSION                 UINT32_C(10)
 /** Maximum size of a message, header included. */
 #define VMI_MSG_SIZE_MAX            _64K
 
@@ -364,42 +364,6 @@ typedef struct VMIEVENTREPLY
 AssertCompileSize(VMIEVENTREPLY, 20);
 
 /**
- * Body of VMI_MSG_EVENT.
- */
-typedef struct VMIEVENT
-{
-    /** The vCPU, parked until VMI_MSG_EVENT_REPLY. */
-    uint32_t idCpu;
-    /** The vCPU's Active view. */
-    uint16_t idView;
-    uint16_t u16Reserved;
-    /** The event, VMI_INTERCEPT_XXX. */
-    uint32_t uKind;
-    uint32_t u32Reserved;
-    /** Guest-physical address of the instruction at RIP (the int3, or the next
-     *  one to step), NIL_RTGCPHYS if RIP is not mapped; of the access for page
-     *  access events; zero for CR, MSR and CPUID events. */
-    uint64_t GCPhys;
-    /** Instruction length for breakpoint or CPUID events; zero otherwise. */
-    uint32_t cbInstr;
-    /** The control register number or MSR index written; the access
-     *  attempted (VMI_PAGE_ACCESS_XXX) for page access events; original EAX
-     *  leaf for CPUID events; zero for breakpoints and single steps. */
-    uint32_t uReg;
-    union
-    {
-        /** Register value before a write; original ECX subleaf for CPUID;
-         *  zero for breakpoints and single steps. */
-        uint64_t uOld;
-        /** Page access events: the guest-linear address of the access, zero if unknown. */
-        uint64_t GCPtr;
-    } RT_UNION_NM(u);
-    /** The value the write stores; zero for the other kinds. */
-    uint64_t uNew;
-} VMIEVENT;
-AssertCompileSize(VMIEVENT, 48);
-
-/**
  * A segment register in VMIX86REGS: the selector and its hidden base and
  * limit.  The attributes are not part of it, writes leave them unchanged.
  */
@@ -479,6 +443,45 @@ typedef struct VMIX86REGS
     VMIX86DTR   idtr;
 } VMIX86REGS;
 AssertCompileSize(VMIX86REGS, 416);
+
+/**
+ * Body of VMI_MSG_EVENT.
+ */
+typedef struct VMIEVENT
+{
+    /** The vCPU, parked until VMI_MSG_EVENT_REPLY. */
+    uint32_t idCpu;
+    /** The vCPU's Active view. */
+    uint16_t idView;
+    uint16_t u16Reserved;
+    /** The event, VMI_INTERCEPT_XXX. */
+    uint32_t uKind;
+    uint32_t u32Reserved;
+    /** Guest-physical address of the instruction at RIP (the int3, or the next
+     *  one to step), NIL_RTGCPHYS if RIP is not mapped; of the access for page
+     *  access events; zero for CR, MSR and CPUID events. */
+    uint64_t GCPhys;
+    /** Instruction length for breakpoint or CPUID events; zero otherwise. */
+    uint32_t cbInstr;
+    /** The control register number or MSR index written; the access
+     *  attempted (VMI_PAGE_ACCESS_XXX) for page access events; original EAX
+     *  leaf for CPUID events; zero for breakpoints and single steps. */
+    uint32_t uReg;
+    union
+    {
+        /** Register value before a write; original ECX subleaf for CPUID;
+         *  zero for breakpoints and single steps. */
+        uint64_t uOld;
+        /** Page access events: the guest-linear address of the access, zero if unknown. */
+        uint64_t GCPtr;
+    } RT_UNION_NM(u);
+    /** The value the write stores; zero for the other kinds. */
+    uint64_t uNew;
+    /** The vCPU's registers at the time of the event (protocol v10+). */
+    VMIX86REGS Regs;
+} VMIEVENT;
+AssertCompileSize(VMIEVENT, 464);
+
 
 #ifdef IN_RING3
 VMMR3_INT_DECL(int)  VMIR3Create(PUVM pUVM, void **ppvVmi);

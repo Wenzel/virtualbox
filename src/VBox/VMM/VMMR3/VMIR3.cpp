@@ -1849,6 +1849,15 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
         /* DBGF leaves RIP at the one-byte int3.  Reading through PGM would see the Default-view
            instruction when an Active Memory view remaps that page. */
         Event.cbInstr = 1;
+#ifdef VBOX_VMM_TARGET_X86
+    /* Protocol v10+: include registers in the event */
+    CPUM_IMPORT_EXTRN_RET(pVCpu, CPUMCTX_EXTRN_ALL);
+    rc = vmiR3RegsReadOnEmt(pVM, &Event.Regs);
+    if (RT_FAILURE(rc))
+        return rc;
+#else
+    RT_ZERO(Event.Regs);
+#endif
 
     uint32_t const idCpu = pVCpu->idCpu;
     pThis->paCpus[idCpu].uKind = uKind;
