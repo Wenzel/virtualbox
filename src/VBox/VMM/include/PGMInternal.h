@@ -3355,6 +3355,10 @@ typedef struct PGM
     RTGCPHYS                       GCPhysVmiHidden;
     /** Number of pages in the Hidden page pool. */
     uint32_t                       cVmiHiddenPages;
+    /** Number of shadow pool clears for VMI page-access/remap changes. */
+    uint64_t                       cVmiPoolClears;
+    /** Number of ring-3 exits for EPT misses in non-default views. */
+    uint64_t                       cVmiRing3Exits;
 
     STAMPROFILE                     StatLargePageAlloc;     /**< Time spent by the host OS for large page allocation. */
     STAMCOUNTER                     StatLargePageAllocFailed; /**< Count allocation failures. */

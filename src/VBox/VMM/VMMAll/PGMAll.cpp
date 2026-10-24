@@ -406,6 +406,8 @@ static bool pgmHandlePageZeroingCode(PVMCPUCC pVCpu, PCPUMCTX pCtx);
  */
 VMMR3_INT_DECL(bool) PGMR3VmiSyncViewMiss(PVMCPU pVCpu)
 {
+    PVM pVM = pVCpu->CTX_SUFF(pVM);
+    pVM->pgm.s.cVmiRing3Exits++;
     if (!pVCpu->pgm.s.Vmi.fViewMiss)
         return false;
     pVCpu->pgm.s.Vmi.fViewMiss = false;

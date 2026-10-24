@@ -562,6 +562,9 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3PageAccessSetRendezvous(PVM pVM, PVMCPU p
     }
     if (fChanged)
     {
+        pVM->pgm.s.cVmiPoolClears++;
+        /* TODO #14: Implement targeted invalidation to flush only affected GFN's shadow entries.
+         * For now, keep the coarse flush for correctness. */
         pgmR3PoolClearAllRendezvous(pVM, pVCpu, NULL);
         PGM_INVL_ALL_VCPU_TLBS(pVM);
         IEMTlbInvalidateAllPhysicalAllCpus(pVM, pVCpu->idCpu, IEMTLBPHYSFLUSHREASON_MISC);
@@ -2079,6 +2082,8 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3ClearViewRendezvous(PVM pVM, PVMCPU pVCpu
     VMIR3CLEARVIEW Clear = { pVM, (uint16_t)(uintptr_t)pvUser };
     PGM_LOCK_VOID(pVM);
     RTAvloGCPhysDoWithAll(&pVM->pgm.s.VmiPages, true, vmiR3ClearViewPage, &Clear);
+    pVM->pgm.s.cVmiPoolClears++;
+    /* TODO #14: Optimize view destroy flush */
     pgmR3PoolClearAllRendezvous(pVM, pVCpu, NULL);
     PGM_INVL_ALL_VCPU_TLBS(pVM);
     IEMTlbInvalidateAllPhysicalAllCpus(pVM, pVCpu->idCpu, IEMTLBPHYSFLUSHREASON_MISC);
@@ -2111,6 +2116,8 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3RemapRendezvous(PVM pVM, PVMCPU pVCpu, vo
             && pVmiPage->aidRemap[pRemap->Req.idView] != pRemap->Req.idTargetPage)
         {
             pVmiPage->aidRemap[pRemap->Req.idView] = pRemap->Req.idTargetPage;
+            pVM->pgm.s.cVmiPoolClears++;
+            /* TODO #14: Implement targeted invalidation */
             pgmR3PoolClearAllRendezvous(pVM, pVCpu, NULL);
             PGM_INVL_ALL_VCPU_TLBS(pVM);
             IEMTlbInvalidateAllPhysicalAllCpus(pVM, pVCpu->idCpu, IEMTLBPHYSFLUSHREASON_MISC);
@@ -2843,6 +2850,10 @@ VMMR3_INT_DECL(void) VMIR3Terminate(PUVM pUVM, void *pvVmi)
             LogRel(("VMI: The server thread did not stop (%Rrc), abandoning it\n", rc));
             return;
         }
+        PVM pVM = pUVM->pVM;
+        if (pVM)
+            LogRel(("VMI: Performance: %llu pool clears, %llu ring-3 EPT exits\n",
+                    pVM->pgm.s.cVmiPoolClears, pVM->pgm.s.cVmiRing3Exits));
     }
     if (pThis->fAtStateRegistered)
     {

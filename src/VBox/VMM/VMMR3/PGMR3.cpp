@@ -1375,6 +1375,10 @@ static int pgmR3InitStats(PVM pVM)
     PGM_REG_COUNTER(&pPGM->StatLargePageTlbFlush,               "/PGM/LargePage/TlbFlush",            "The number of times a full VCPU TLB flush was required after a large allocation.");
     PGM_REG_COUNTER(&pPGM->StatLargePageZeroEvict,              "/PGM/LargePage/ZeroEvict",           "The number of zero page mappings we had to evict when allocating a large page.");
 #endif
+#ifdef VBOX_VMM_TARGET_X86
+    PGM_REG_U64(&pPGM->cVmiPoolClears,                          "/PGM/VMI/PoolClears",                "Shadow pool clears for VMI page-access/remap changes.");
+    PGM_REG_U64(&pPGM->cVmiRing3Exits,                          "/PGM/VMI/Ring3Exits",                "Ring-3 exits for EPT misses in non-default views.");
+#endif
 #ifdef VBOX_WITH_STATISTICS
 # ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
     PGM_REG_PROFILE(&pStats->StatLargePageAlloc2,               "/PGM/LargePage/Alloc2",              "Time spent allocating large pages.");
