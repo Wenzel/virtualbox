@@ -1463,7 +1463,6 @@ static DECLCALLBACK(int) tmR3Load(PVM pVM, PSSMHANDLE pSSM, uint32_t uVersion, u
 
     /* the cpu tick clock. */
     pVM->tm.s.cTSCsTicking = 0;
-    pVM->tm.s.offTSCPause = 0;
     pVM->tm.s.u64LastPausedTSC = 0;
     for (VMCPUID i = 0; i < pVM->cCpus; i++)
     {

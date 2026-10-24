@@ -290,6 +290,14 @@ followed by resume does not. Disconnect removes page restrictions, clears
 every intercept and unblocks each Parked EMT without reinjection before
 the existing pause cleanup.
 
+Heavy event traffic repeatedly parks and resumes individual EMTs while peers
+continue executing. TM must resume each vCPU's TSC from its saved tick and the
+current ticks of running peers, not add the last VM-wide pause adjustment to
+the vCPU's raw-source offset again. Reapplying that adjustment on each event
+can push the offset past the host TSC, wrap the guest tick calculation and
+effectively freeze guest time; an overdue timer is then a symptom, not the
+cause. The resumed vCPU stays monotonic and synchronized with its peers.
+
 ## CR and MSR write intercepts
 
 These drive the vCPU's own VT-x controls (libmicrovmi ADR-0006), not DBGF's

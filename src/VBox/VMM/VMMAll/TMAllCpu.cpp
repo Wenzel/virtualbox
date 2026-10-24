@@ -151,42 +151,48 @@ int tmCpuTickResumeLocked(PVMCC pVM, PVMCPUCC pVCpu)
         pVCpu->tm.s.fTSCTicking = true;
         uint32_t c = ASMAtomicIncU32(&pVM->tm.s.cTSCsTicking);
         AssertMsgReturn(c <= pVM->cCpus, ("%u vs %u\n", c, pVM->cCpus), VERR_TM_VIRTUAL_TICKING_IPE);
+        /* A CPU resuming while another still ticks needs its own offset.
+         * Reusing a VM-wide pause adjustment would compound it on every
+         * per-CPU suspend/resume cycle.  Keep it in step with running CPUs
+         * instead of resuming seconds behind a peer after a long pause. */
+        uint64_t uResumeTick = c == 1
+                             ? pVM->tm.s.u64LastPausedTSC
+                             : RT_MAX(pVCpu->tm.s.u64TSC, pVM->tm.s.u64LastPausedTSC);
         if (c == 1)
-        {
-            /* The first VCPU to resume. */
-            uint64_t    offTSCRawSrcOld = pVCpu->tm.s.offTSCRawSrc;
-
             STAM_COUNTER_INC(&pVM->tm.s.StatTSCResume);
-
-            /* When resuming, use the TSC value of the last stopped VCPU to avoid the TSC going back. */
-            switch (pVM->tm.s.enmTSCMode)
-            {
-                case TMTSCMODE_REAL_TSC_OFFSET:
-                    pVCpu->tm.s.offTSCRawSrc = SUPReadTsc() * pVM->tm.s.u8TSCMultiplier - pVM->tm.s.u64LastPausedTSC;
-                    break;
-                case TMTSCMODE_VIRT_TSC_EMULATED:
-                case TMTSCMODE_DYNAMIC:
-                    pVCpu->tm.s.offTSCRawSrc = tmCpuTickGetRawVirtual(pVM, false /* don't check for pending timers */)
-                                             - pVM->tm.s.u64LastPausedTSC;
-                    break;
-                case TMTSCMODE_NATIVE_API:
-                {
-                    int rc = NEMHCResumeCpuTickOnAll(pVM, pVCpu, pVM->tm.s.u64LastPausedTSC);
-                    AssertRCReturn(rc, rc);
-                    pVCpu->tm.s.offTSCRawSrc = offTSCRawSrcOld = 0;
-                    break;
-                }
-                default:
-                    AssertFailedReturn(VERR_IPE_NOT_REACHED_DEFAULT_CASE);
-            }
-
-            /* Calculate the offset addendum for other VCPUs to use. */
-            pVM->tm.s.offTSCPause = pVCpu->tm.s.offTSCRawSrc - offTSCRawSrcOld;
-        }
-        else
+        switch (pVM->tm.s.enmTSCMode)
         {
-            /* All other VCPUs (if any). */
-            pVCpu->tm.s.offTSCRawSrc += pVM->tm.s.offTSCPause;
+            case TMTSCMODE_REAL_TSC_OFFSET:
+            case TMTSCMODE_VIRT_TSC_EMULATED:
+            case TMTSCMODE_DYNAMIC:
+            {
+                uint64_t const uRawNow = pVM->tm.s.enmTSCMode == TMTSCMODE_REAL_TSC_OFFSET
+                                       ? SUPReadTsc() * pVM->tm.s.u8TSCMultiplier
+                                       : tmCpuTickGetRawVirtual(pVM, false /* don't check for pending timers */);
+                if (c > 1)
+                    for (VMCPUID idCpu = 0; idCpu < pVM->cCpus; idCpu++)
+                    {
+                        PVMCPUCC pOther = VMCC_GET_CPU(pVM, idCpu);
+                        if (pOther != pVCpu && pOther->tm.s.fTSCTicking)
+                        {
+                            uint64_t const offOther = ASMAtomicReadU64(&pOther->tm.s.offTSCRawSrc);
+                            if (uRawNow >= offOther)
+                                uResumeTick = RT_MAX(uResumeTick, uRawNow - offOther);
+                        }
+                    }
+                pVCpu->tm.s.offTSCRawSrc = uRawNow - uResumeTick;
+                break;
+            }
+            case TMTSCMODE_NATIVE_API:
+                if (c == 1)
+                {
+                    int rc = NEMHCResumeCpuTickOnAll(pVM, pVCpu, uResumeTick);
+                    AssertRCReturn(rc, rc);
+                }
+                pVCpu->tm.s.offTSCRawSrc = 0;
+                break;
+            default:
+                AssertFailedReturn(VERR_IPE_NOT_REACHED_DEFAULT_CASE);
         }
     }
     return VINF_SUCCESS;

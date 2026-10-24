@@ -468,8 +468,6 @@ typedef struct TM
      * The config variable implies @c enmTSCMode would be
      * TMTSCMODE_VIRT_TSC_EMULATED. */
     uint64_t                    cTSCTicksPerSecond;
-    /** The TSC difference introduced by pausing the VM. */
-    uint64_t                    offTSCPause;
     /** The TSC value when the last TSC was paused. */
     uint64_t                    u64LastPausedTSC;
     /** CPU TSCs ticking indicator (one for each VCPU). */
