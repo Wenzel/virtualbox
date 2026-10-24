@@ -60,6 +60,7 @@
 #include <VBox/vmm/uvm.h>
 #include <VBox/err.h>
 #include <VBox/log.h>
+#include <VBox/sup.h>
 #include <iprt/asm.h>
 #include <iprt/assert.h>
 #include <iprt/dir.h>
@@ -462,7 +463,19 @@ static DECLCALLBACK(int) vmiR3FreeViewPage(PAVLOGCPHYSNODECORE pNode, void *pvUs
     return VINF_SUCCESS;
 }
 
-/** Gets or creates sparse Memory-view state for a RAM page, PGM lock held. */
+/** Empties the VBoxVMI page hash table, if any (EMT rendezvous, or before it is published). */
+static void vmiR3ClearPageHash(PVM pVM)
+{
+    PPGMVMIPAGEHASH const paHash = pVM->pgm.s.paVmiPageHashR3;
+    if (paHash)
+        for (uint32_t i = 0; i < PGM_VMI_HASH_TABLE_SIZE; i++)
+            paHash[i].GCPhysPage = NIL_RTGCPHYS;
+    pVM->pgm.s.cVmiPageHashEntries = 0;
+    pVM->pgm.s.fVmiPageHashFull    = false;
+}
+
+/** Gets or creates sparse Memory-view state for a RAM page and its ring-0 hash table copy,
+ *  PGM lock held, in an EMT rendezvous (ring-0 reads the table unlocked). */
 static int vmiR3GetViewPage(PVM pVM, RTGCPHYS GCPhys, bool fCreate, PPGMVMIPAGE *ppVmiPage)
 {
     RTGCPHYS const GCPhysPage = GCPhys & ~(RTGCPHYS)GUEST_PAGE_OFFSET_MASK;
@@ -480,6 +493,20 @@ static int vmiR3GetViewPage(PVM pVM, RTGCPHYS GCPhys, bool fCreate, PPGMVMIPAGE 
         MMR3HeapFree(*ppVmiPage);
         return VERR_ALREADY_EXISTS;
     }
+    if (pVM->pgm.s.cVmiPageHashEntries >= PGM_VMI_HASH_TABLE_MAX)
+        pVM->pgm.s.fVmiPageHashFull = true; /* Ring-0 hands every view miss to ring-3 again. */
+    else
+    {
+        PPGMVMIPAGEHASH pEntry = pgmVmiHashLookup(pVM, GCPhysPage, true /*fCreate*/);
+        if (pEntry)
+        {
+            for (uint32_t idView = 0; idView < VMI_MEMORY_VIEW_MAX; idView++)
+                pEntry->aidRemap[idView] = VMI_REMAP_RESTORE_PAGE;
+            RT_ZERO(pEntry->afDenied);
+            pEntry->GCPhysPage = GCPhysPage;
+            pVM->pgm.s.cVmiPageHashEntries++;
+        }
+    }
     return VINF_SUCCESS;
 }
 
@@ -488,8 +515,8 @@ static int vmiR3GetViewPage(PVM pVM, RTGCPHYS GCPhys, bool fCreate, PPGMVMIPAGE 
  *
  * The Default view's restriction lives in the per-page PGMPAGE bits (`u3VmiDeniedY`), read and
  * written from every context, same as before Memory views; other views live in the sparse
- * `VmiPages` heap table, ring-3 only (`pgmVmiGetPageAccess`, `pgmVmiGetRemap`), so ring-0 and
- * raw-mode never dereference it.
+ * `VmiPages` heap tree, ring-3 only, mirrored into the page hash table that ring-0 reads
+ * (`pgmVmiGetPageAccess`, `pgmVmiGetRemap`).
  *
  * ONCE rendezvous: stops all vCPUs to update pool tracking (pgmPoolTrackUpdateGCPhys modifies
  * shadow page tables that running vCPUs might be using). Physical handlers (PGMR3PhysRomProtect)
@@ -529,6 +556,7 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3PageAccessSetRendezvous(PVM pVM, PVMCPU p
             pVM->pgm.s.cVmiRestrictedPages = 0;
         }
         RTAvloGCPhysDestroy(&pVM->pgm.s.VmiPages, vmiR3FreeViewPage, pVM);
+        vmiR3ClearPageHash(pVM);
         pReq->rc = VINF_SUCCESS;
     }
     else
@@ -573,6 +601,9 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3PageAccessSetRendezvous(PVM pVM, PVMCPU p
                     pVmiPage->afDenied[pReq->idView] = fDenied;
                     pPageForFlush = pPage;
                     GCPhysForFlush = pReq->GCPhys;
+                    PPGMVMIPAGEHASH pEntry = pgmVmiHashLookup(pVM, pVmiPage->Core.Key, false);
+                    if (pEntry)
+                        pEntry->afDenied[pReq->idView] = fDenied;
                 }
                 fChanged = true;
             }
@@ -2105,6 +2136,12 @@ static DECLCALLBACK(int) vmiR3ClearViewPage(PAVLOGCPHYSNODECORE pNode, void *pvU
         ASMAtomicDecU32(&pClear->pVM->dbgf.s.cVmiIntercepts);
     }
     pVmiPage->aidRemap[pClear->idView] = VMI_REMAP_RESTORE_PAGE;
+    PPGMVMIPAGEHASH pEntry = pgmVmiHashLookup(pClear->pVM, pVmiPage->Core.Key, false);
+    if (pEntry)
+    {
+        pEntry->afDenied[pClear->idView] = 0;
+        pEntry->aidRemap[pClear->idView] = VMI_REMAP_RESTORE_PAGE;
+    }
     return VINF_SUCCESS;
 }
 
@@ -2153,6 +2190,9 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3RemapRendezvous(PVM pVM, PVMCPU pVCpu, vo
         {
             uint64_t const idOldTarget = pVmiPage->aidRemap[pRemap->Req.idView];
             pVmiPage->aidRemap[pRemap->Req.idView] = pRemap->Req.idTargetPage;
+            PPGMVMIPAGEHASH pEntry = pgmVmiHashLookup(pVM, pVmiPage->Core.Key, false);
+            if (pEntry)
+                pEntry->aidRemap[pRemap->Req.idView] = pRemap->Req.idTargetPage;
             /* Step 2: Targeted flush on source page and old target page */
             bool fFlushTLBs = false;
             if (idOldTarget != VMI_REMAP_RESTORE_PAGE)
@@ -2207,8 +2247,25 @@ static bool vmiR3HandleMemoryView(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
                     rc = VERR_DBGF_ALREADY_ATTACHED;
                 else
                 {
-                    pVM->pgm.s.bmVmiViews = RT_BIT_32(VMI_MEMORY_VIEW_DEFAULT);
-                    ASMAtomicIncU32(&pVM->dbgf.s.cVmiIntercepts);
+                    /* The page hash table must be mapped in ring-0 too: ring-0 never touches ring-3 heap. */
+                    if (!pVM->pgm.s.paVmiPageHashR3)
+                    {
+                        void    *pvR3 = NULL;
+                        RTR0PTR  pvR0 = NIL_RTR0PTR;
+                        rc = SUPR3PageAllocEx(RT_ALIGN_32(PGM_VMI_HASH_TABLE_SIZE * sizeof(PGMVMIPAGEHASH), HOST_PAGE_SIZE)
+                                              >> HOST_PAGE_SHIFT, 0 /*fFlags*/, &pvR3, &pvR0, NULL /*paPages*/);
+                        if (RT_SUCCESS(rc))
+                        {
+                            pVM->pgm.s.paVmiPageHashR3 = (PPGMVMIPAGEHASH)pvR3;
+                            vmiR3ClearPageHash(pVM);
+                            pVM->pgm.s.paVmiPageHashR0 = (R0PTRTYPE(PPGMVMIPAGEHASH))pvR0;
+                        }
+                    }
+                    if (RT_SUCCESS(rc))
+                    {
+                        pVM->pgm.s.bmVmiViews = RT_BIT_32(VMI_MEMORY_VIEW_DEFAULT);
+                        ASMAtomicIncU32(&pVM->dbgf.s.cVmiIntercepts);
+                    }
                 }
             }
             else if (!fEnable && pVM->pgm.s.bmVmiViews)
@@ -2909,8 +2966,18 @@ VMMR3_INT_DECL(void) VMIR3Terminate(PUVM pUVM, void *pvVmi)
         }
         PVM pVM = pUVM->pVM;
         if (pVM)
+        {
             LogRel(("VMI: Performance: %llu pool clears, %llu ring-3 EPT exits\n",
                     pVM->pgm.s.cVmiPoolClears, pVM->pgm.s.cVmiRing3Exits));
+            /* No EMT runs guest code any more (VM off or never started). */
+            if (pVM->pgm.s.paVmiPageHashR3)
+            {
+                pVM->pgm.s.paVmiPageHashR0 = NIL_RTR0PTR;
+                SUPR3PageFreeEx(pVM->pgm.s.paVmiPageHashR3,
+                                RT_ALIGN_32(PGM_VMI_HASH_TABLE_SIZE * sizeof(PGMVMIPAGEHASH), HOST_PAGE_SIZE) >> HOST_PAGE_SHIFT);
+                pVM->pgm.s.paVmiPageHashR3 = NULL;
+            }
+        }
     }
     if (pThis->fAtStateRegistered)
     {

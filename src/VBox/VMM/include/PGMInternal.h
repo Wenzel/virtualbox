@@ -1226,6 +1226,24 @@ typedef struct PGMVMIPAGE
 } PGMVMIPAGE;
 typedef PGMVMIPAGE *PPGMVMIPAGE;
 
+/** Ring-0 copy of one PGMVMIPAGE, in the open-addressing table PGM::paVmiPageHashR0.
+ * Slots are only ever cleared all together (no tombstones needed). */
+typedef struct PGMVMIPAGEHASH
+{
+    /** Guest-physical page address (key), NIL_RTGCPHYS if the slot is free. */
+    RTGCPHYS           GCPhysPage;
+    uint64_t           aidRemap[VMI_MEMORY_VIEW_MAX];
+    uint8_t            afDenied[VMI_MEMORY_VIEW_MAX];
+} PGMVMIPAGEHASH;
+AssertCompileSize(PGMVMIPAGEHASH, 8 + 128 + 16);
+typedef PGMVMIPAGEHASH *PPGMVMIPAGEHASH;
+
+/** Slots in the VBoxVMI page hash table. */
+#define PGM_VMI_HASH_TABLE_SIZE     8192
+/** Pages the table takes before it counts as full (3/4 load keeps linear probes short). */
+#define PGM_VMI_HASH_TABLE_MAX      (PGM_VMI_HASH_TABLE_SIZE / 4 * 3)
+
+
 /** @def PGM_PAGE_GET_TRACKING
  * Gets the packed shadow page pool tracking data associated with a guest page.
  * @returns uint16_t containing the data.
@@ -3349,6 +3367,16 @@ typedef struct PGM
     uint32_t                        cVmiRestrictedPages;
     /** Sparse per-page VBoxVMI Memory-view state, keyed by page-aligned GPA. */
     AVLOGCPHYSTREE                 VmiPages;
+    /** Ring-3 mapping of the VBoxVMI page hash table, mirroring VmiPages for ring-0
+     *  (written only in EMT rendezvous). */
+    R3PTRTYPE(PPGMVMIPAGEHASH)     paVmiPageHashR3;
+    /** Ring-0 mapping of the same table. */
+    R0PTRTYPE(PPGMVMIPAGEHASH)     paVmiPageHashR0;
+    /** Number of occupied slots in the hash table. */
+    uint32_t                       cVmiPageHashEntries;
+    /** Set when VmiPages outgrew the hash table: ring-0 then defers every non-Default
+     *  view miss to ring-3 again, until the next clear. */
+    bool                           fVmiPageHashFull;
     /** Allocated Memory views; bit zero is always set while views are enabled. */
     uint32_t                       bmVmiViews;
     /** First guest-physical byte of the Hidden page pool. */
@@ -4130,6 +4158,8 @@ int             pgmPoolAlloc(PVMCC pVM, RTGCPHYS GCPhys, PGMPOOLKIND enmKind, PG
 int             pgmVmiSwitchEptView(PVMCPU pVCpu, uint16_t idView, bool fIntercept);
 # endif
 uint32_t        pgmVmiGetPageAccess(PVMCC pVM, uint16_t idView, RTGCPHYS GCPhys);
+PPGMVMIPAGEHASH pgmVmiHashLookup(PVMCC pVM, RTGCPHYS GCPhysPage, bool fCreate);
+bool            pgmVmiSyncViewMiss(PVMCPUCC pVCpu, RTGCPHYS GCPhysPage, uint32_t fAccess);
 RTGCPHYS        pgmVmiGetRemap(PVMCC pVM, uint16_t idView, RTGCPHYS GCPhys);
 void            pgmPoolFree(PVM pVM, RTHCPHYS HCPhys, uint16_t iUser, uint32_t iUserTable);
 void            pgmPoolFreeByPage(PPGMPOOL pPool, PPGMPOOLPAGE pPage, uint16_t iUser, uint32_t iUserTable);

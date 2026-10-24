@@ -5743,13 +5743,45 @@ VMM_INT_DECL(int) PGMPhysIemQueryAccess(PVMCC pVM, RTGCPHYS GCPhys, bool fWritab
 }
 
 /**
+ * Finds a page's slot in the VBoxVMI page hash table (linear probing).
+ *
+ * The table never fills past PGM_VMI_HASH_TABLE_MAX and slots are only cleared all
+ * together, so every probe ends on a free slot.
+ *
+ * @returns The page's slot; if absent, the free slot to fill when @a fCreate,
+ *          else NULL.  NULL too if the table does not exist.
+ * @param   pVM         The cross context VM structure.
+ * @param   GCPhysPage  The page-aligned guest-physical address.
+ * @param   fCreate     Whether to return the free slot of an absent page.
+ */
+PPGMVMIPAGEHASH pgmVmiHashLookup(PVMCC pVM, RTGCPHYS GCPhysPage, bool fCreate)
+{
+    PPGMVMIPAGEHASH const paHash = pVM->pgm.s.CTX_SUFF(paVmiPageHash);
+    if (!paHash)
+        return NULL;
+    uint32_t idx = (uint32_t)(((GCPhysPage >> GUEST_PAGE_SHIFT) * UINT64_C(2654435761)) % PGM_VMI_HASH_TABLE_SIZE);
+    for (uint32_t cProbes = 0; cProbes < PGM_VMI_HASH_TABLE_SIZE; cProbes++)
+    {
+        PPGMVMIPAGEHASH const pEntry = &paHash[idx];
+        if (pEntry->GCPhysPage == GCPhysPage)
+            return pEntry;
+        if (pEntry->GCPhysPage == NIL_RTGCPHYS)
+            return fCreate ? pEntry : NULL;
+        idx = (idx + 1) % PGM_VMI_HASH_TABLE_SIZE;
+    }
+    AssertFailed();
+    return NULL;
+}
+
+
+/**
  * Gets a page restriction for one Memory view.
  *
  * The Default view's restriction is the per-page PGMPAGE bits, read in every context exactly as
- * before Memory views existed. Every other view's sparse state lives in a ring-3 process heap
- * (`VmiPages`), so it is never dereferenced outside ring-3: a page denied there reads as fully
- * denied elsewhere, which forces the access (or the EPT sync building its PTE) to ring-3, the
- * only context that resolves it correctly.
+ * before Memory views existed. Every other view's sparse state lives in the ring-3 heap tree
+ * `VmiPages`, which ring-0 reads through its copy in the hash table (`paVmiPageHashR0`). Once
+ * that table is full or absent a page reads as fully denied in ring-0, which forces the access
+ * (or the EPT sync building its PTE) to ring-3.
  */
 uint32_t pgmVmiGetPageAccess(PVMCC pVM, uint16_t idView, RTGCPHYS GCPhys)
 {
@@ -5758,25 +5790,27 @@ uint32_t pgmVmiGetPageAccess(PVMCC pVM, uint16_t idView, RTGCPHYS GCPhys)
         PPGMPAGE pPage = pgmPhysGetPage(pVM, GCPhys);
         return pPage ? VMI_PAGE_ACCESS_RWX & ~PGM_PAGE_GET_VMI_DENIED(pPage) : VMI_PAGE_ACCESS_RWX;
     }
-#ifdef IN_RING3
     if (idView >= VMI_MEMORY_VIEW_MAX || !pVM->pgm.s.cVmiRestrictedPages)
         return VMI_PAGE_ACCESS_RWX;
+#ifdef IN_RING3
     PPGMVMIPAGE pVmiPage = (PPGMVMIPAGE)RTAvloGCPhysGet(&pVM->pgm.s.VmiPages,
                                                         GCPhys & ~(RTGCPHYS)GUEST_PAGE_OFFSET_MASK);
     return pVmiPage ? VMI_PAGE_ACCESS_RWX & ~pVmiPage->afDenied[idView] : VMI_PAGE_ACCESS_RWX;
 #else
-    RT_NOREF(GCPhys);
-    return idView < VMI_MEMORY_VIEW_MAX ? 0 : VMI_PAGE_ACCESS_RWX;
+    if (!pVM->pgm.s.paVmiPageHashR0 || pVM->pgm.s.fVmiPageHashFull)
+        return 0;
+    PPGMVMIPAGEHASH pEntry = pgmVmiHashLookup(pVM, GCPhys & ~(RTGCPHYS)GUEST_PAGE_OFFSET_MASK, false);
+    return pEntry ? VMI_PAGE_ACCESS_RWX & ~pEntry->afDenied[idView] : VMI_PAGE_ACCESS_RWX;
 #endif
 }
 
 /**
  * Resolves one page through a Memory view, preserving the byte offset.
  *
- * The Default view never remaps. Every other view's Remaps live in the ring-3-only `VmiPages`
- * heap (see {@link pgmVmiGetPageAccess}); outside ring-3 an unresolved remap reads as
- * `NIL_RTGCPHYS`, an address nothing backs, so the caller treats the page as not present and
- * the access escalates to ring-3.
+ * The Default view never remaps. Every other view's Remaps live in `VmiPages`, read in ring-0
+ * through the hash table (see {@link pgmVmiGetPageAccess}); when ring-0 cannot use the table an
+ * unresolved remap reads as `NIL_RTGCPHYS`, an address nothing backs, so the caller treats the
+ * page as not present and the access escalates to ring-3.
  */
 RTGCPHYS pgmVmiGetRemap(PVMCC pVM, uint16_t idView, RTGCPHYS GCPhys)
 {
@@ -5785,13 +5819,16 @@ RTGCPHYS pgmVmiGetRemap(PVMCC pVM, uint16_t idView, RTGCPHYS GCPhys)
 #ifdef IN_RING3
     PPGMVMIPAGE pVmiPage = (PPGMVMIPAGE)RTAvloGCPhysGet(&pVM->pgm.s.VmiPages,
                                                         GCPhys & ~(RTGCPHYS)GUEST_PAGE_OFFSET_MASK);
-    if (!pVmiPage || pVmiPage->aidRemap[idView] == VMI_REMAP_RESTORE_PAGE)
-        return GCPhys;
-    return pVmiPage->aidRemap[idView] * GUEST_PAGE_SIZE + (GCPhys & GUEST_PAGE_OFFSET_MASK);
+    uint64_t const idTarget = pVmiPage ? pVmiPage->aidRemap[idView] : VMI_REMAP_RESTORE_PAGE;
 #else
-    RT_NOREF(pVM);
-    return NIL_RTGCPHYS;
+    if (!pVM->pgm.s.paVmiPageHashR0 || pVM->pgm.s.fVmiPageHashFull)
+        return NIL_RTGCPHYS;
+    PPGMVMIPAGEHASH pEntry = pgmVmiHashLookup(pVM, GCPhys & ~(RTGCPHYS)GUEST_PAGE_OFFSET_MASK, false);
+    uint64_t const idTarget = pEntry ? pEntry->aidRemap[idView] : VMI_REMAP_RESTORE_PAGE;
 #endif
+    if (idTarget == VMI_REMAP_RESTORE_PAGE)
+        return GCPhys;
+    return idTarget * GUEST_PAGE_SIZE + (GCPhys & GUEST_PAGE_OFFSET_MASK);
 }
 
 /** Gets the accesses allowed in this vCPU's EPT view. */
@@ -5840,8 +5877,8 @@ VMM_INT_DECL(VBOXSTRICTRC) PGMPhysVmiCheckAccess(PVMCPUCC pVCpu, RTGCPHYS GCPhys
     if (!fDenied)
         return VINF_SUCCESS;
 #ifndef IN_RING3
-    /* Outside ring-3 a non-Default view reads as fully denied (pgmVmiGetPageAccess): only ring-3
-       knows whether the access is really restricted, report nothing here (PGMR3VmiSyncViewMiss). */
+    /* Outside ring-3 a non-Default view's restriction may read as fully denied (pgmVmiGetPageAccess
+       without the page hash table): ring-3 decides and reports it (PGMR3VmiSyncViewMiss). */
     if (pVCpu->pgm.s.Vmi.idView != VMI_MEMORY_VIEW_DEFAULT)
     {
         pVCpu->pgm.s.Vmi.fViewMiss       = true;

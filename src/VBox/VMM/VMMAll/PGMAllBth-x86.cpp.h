@@ -423,14 +423,19 @@ PGM_BTH_DECL(int, Trap0eHandler)(PVMCPUCC pVCpu, RTGCUINT uErr, PCPUMCTX pCtx, R
     *pfLockTaken = false;
 
 # if PGM_SHW_TYPE == PGM_TYPE_EPT
-    /* A non-Default Memory view's Remaps and page-access restrictions live in a ring-3-only
-       heap table (ADR: VBoxVMI Memory views); ring-0 cannot sync its EPT entries accurately,
-       so ring-3 syncs them (PGMR3VmiSyncViewMiss). */
+    /* A non-Default Memory view's EPT entries are synced from its Remaps and restrictions
+       (ADR: VBoxVMI Memory views), which ring-0 reads from the VBoxVMI page hash table.
+       Whatever ring-0 cannot settle goes to ring-3 (PGMR3VmiSyncViewMiss). */
     if (pVCpu->pgm.s.Vmi.idView != VMI_MEMORY_VIEW_DEFAULT)
     {
+        uint8_t const fAccess = uErr & X86_TRAP_PF_ID ? VMI_PAGE_ACCESS_X
+                              : uErr & X86_TRAP_PF_RW ? VMI_PAGE_ACCESS_W : VMI_PAGE_ACCESS_R;
+#  if PGM_GST_TYPE == PGM_TYPE_PROT && !defined(VBOX_WITH_ONLY_PGM_NEM_MODE)
+        if (pgmVmiSyncViewMiss(pVCpu, (RTGCPHYS)pvFault & ~(RTGCPHYS)GUEST_PAGE_OFFSET_MASK, fAccess))
+            return VINF_SUCCESS;
+#  endif
         pVCpu->pgm.s.Vmi.fViewMiss       = true;
-        pVCpu->pgm.s.Vmi.fViewMissAccess = uErr & X86_TRAP_PF_ID ? VMI_PAGE_ACCESS_X
-                                         : uErr & X86_TRAP_PF_RW ? VMI_PAGE_ACCESS_W : VMI_PAGE_ACCESS_R;
+        pVCpu->pgm.s.Vmi.fViewMissAccess = fAccess;
         pVCpu->pgm.s.Vmi.GCPhysViewMiss  = (RTGCPHYS)pvFault;
         return VINF_EM_RAW_EMULATE_INSTR;
     }
@@ -4209,7 +4214,7 @@ PGM_BTH_DECL(int, PrefetchPage)(PVMCPUCC pVCpu, RTGCPTR GCPtrPage)
 #endif
 }
 
-#if defined(IN_RING3) && PGM_SHW_TYPE == PGM_TYPE_EPT && PGM_GST_TYPE == PGM_TYPE_PROT && !defined(VBOX_WITH_ONLY_PGM_NEM_MODE)
+#if PGM_SHW_TYPE == PGM_TYPE_EPT && PGM_GST_TYPE == PGM_TYPE_PROT && !defined(VBOX_WITH_ONLY_PGM_NEM_MODE)
 /**
  * Syncs the EPT entry (or whole page table) of a guest-physical page in the
  * vCPU's active VBoxVMI Memory view, applying the view's Remap and restriction.

@@ -391,15 +391,37 @@ static bool pgmHandlePageZeroingCode(PVMCPUCC pVCpu, PCPUMCTX pCtx);
 # undef PGM_SHW_TYPE
 # undef PGM_SHW_NAME
 
-# if defined(IN_RING3) && !defined(VBOX_WITH_ONLY_PGM_NEM_MODE)
+# ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
 /**
- * Handles an EPT exit ring-0 handed over because the vCPU runs in a non-Default
- * VBoxVMI Memory view, whose Remaps and restrictions only ring-3 knows.
+ * Syncs the EPT entry of a non-Default VBoxVMI Memory view miss, in ring-0 or ring-3.
  *
  * An access the view allows gets the view's EPT page table synced and the vCPU
  * resumes in hardware.  A restricted access, or a second miss on the page just
  * synced at the same RIP (handlers, MMIO, write-monitored pages), is left to
- * the caller to emulate, which reports a restricted access as an event.
+ * ring-3 to emulate, which reports a restricted access as an event.
+ *
+ * @returns true if synced (resume), false if ring-3 must decide.
+ * @param   pVCpu       The cross context virtual CPU structure of the calling EMT.
+ * @param   GCPhysPage  The page-aligned guest-physical address missed.
+ * @param   fAccess     The access, VMI_PAGE_ACCESS_XXX.
+ */
+bool pgmVmiSyncViewMiss(PVMCPUCC pVCpu, RTGCPHYS GCPhysPage, uint32_t fAccess)
+{
+    uint64_t const uRip = CPUMGetGuestRIP(pVCpu);
+    if (   (fAccess & ~PGMPhysVmiGetPageAccess(pVCpu, GCPhysPage))
+        || (GCPhysPage == pVCpu->pgm.s.Vmi.GCPhysLastSync && uRip == pVCpu->pgm.s.Vmi.uRipLastSync)
+        || RT_FAILURE(PGM_BTH_NAME_EPT_PROT(VmiSyncViewPage)(pVCpu, GCPhysPage)))
+        return false;
+    pVCpu->pgm.s.Vmi.GCPhysLastSync = GCPhysPage;
+    pVCpu->pgm.s.Vmi.uRipLastSync   = uRip;
+    return true;
+}
+# endif
+
+# if defined(IN_RING3) && !defined(VBOX_WITH_ONLY_PGM_NEM_MODE)
+/**
+ * Handles an EPT exit ring-0 handed over (pgmVmiSyncViewMiss failed there, or
+ * ring-0 could not read the view's state).
  *
  * @returns true if synced (resume), false if the instruction must be emulated.
  * @param   pVCpu   The cross context virtual CPU structure of the calling EMT.
@@ -412,18 +434,14 @@ VMMR3_INT_DECL(bool) PGMR3VmiSyncViewMiss(PVMCPU pVCpu)
         return false;
     pVCpu->pgm.s.Vmi.fViewMiss = false;
     RTGCPHYS const GCPhysPage = pVCpu->pgm.s.Vmi.GCPhysViewMiss & ~(RTGCPHYS)GUEST_PAGE_OFFSET_MASK;
-    uint64_t const uRip       = CPUMGetGuestRIP(pVCpu);
+    /* Ring-0 leaves GCPhysLastSync alone on failure, so a repeated miss is caught here. */
     if (   pVCpu->pgm.s.Vmi.idView == VMI_MEMORY_VIEW_DEFAULT
         || pVCpu->pgm.s.enmShadowMode != PGMMODE_EPT
-        || (pVCpu->pgm.s.Vmi.fViewMissAccess & ~PGMPhysVmiGetPageAccess(pVCpu, GCPhysPage))
-        || (GCPhysPage == pVCpu->pgm.s.Vmi.GCPhysLastSync && uRip == pVCpu->pgm.s.Vmi.uRipLastSync)
-        || RT_FAILURE(PGM_BTH_NAME_EPT_PROT(VmiSyncViewPage)(pVCpu, GCPhysPage)))
+        || !pgmVmiSyncViewMiss(pVCpu, GCPhysPage, pVCpu->pgm.s.Vmi.fViewMissAccess))
     {
         pVCpu->pgm.s.Vmi.GCPhysLastSync = NIL_RTGCPHYS;
         return false;
     }
-    pVCpu->pgm.s.Vmi.GCPhysLastSync = GCPhysPage;
-    pVCpu->pgm.s.Vmi.uRipLastSync   = uRip;
     return true;
 }
 # endif
