@@ -5169,6 +5169,12 @@ static void pgmPoolTrackDeref(PPGMPOOL pPool, PPGMPOOLPAGE pPage)
             pgmPoolTrackDerefPDPTEPT(pPool, pPage, (PEPTPDPT)pvShw);
             break;
 
+        /* VBoxVMI: pgmVmiSwitchEptView unlocks the roots a vCPU leaves, so the cache can evict them.
+           A PML4E has the PDPTE's present bit and address mask. */
+        case PGMPOOLKIND_ROOT_NESTED:
+            pgmPoolTrackDerefPDPTEPT(pPool, pPage, (PEPTPDPT)pvShw);
+            break;
+
 #ifdef VBOX_WITH_NESTED_HWVIRT_VMX_EPT
         case PGMPOOLKIND_EPT_PT_FOR_EPT_PT:
         {
