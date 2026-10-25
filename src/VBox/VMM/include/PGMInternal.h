@@ -4148,6 +4148,7 @@ void            pgmR3PoolWriteProtectPages(PVM pVM);
 # endif
 
 #endif /* IN_RING3 */
+bool            pgmVmiIsViewSpecialPage(PVMCC pVM, PVMCPUCC pVCpu, RTGCPHYS GCPhys);
 #ifndef VBOX_WITH_ONLY_PGM_NEM_MODE
 # ifdef IN_RING0
 int             pgmR0PoolInitVM(PGVM pGVM);

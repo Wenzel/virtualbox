@@ -5500,11 +5500,13 @@ VMM_INT_DECL(int) PGMPhysIemGCPhys2PtrNoLock(PVMCC pVM, PVMCPUCC pVCpu, RTGCPHYS
         }
 
         /*
-         * VBoxVMI: restricted pages and every page of an instruction emulated
-         * for a reply must reach IEM's checked bounce buffers and slow fetch.
+         * VBoxVMI: restricted pages, pages remapped or restricted in this vCPU's
+         * Memory view, and every page of an instruction emulated for a reply must
+         * reach IEM's checked bounce buffers and slow fetch.
          */
         if (RT_UNLIKELY(   PGM_PAGE_GET_VMI_DENIED(&PageCopy)
-                        || pVCpu->pgm.s.Vmi.fEmulating))
+                        || pVCpu->pgm.s.Vmi.fEmulating
+                        || pgmVmiIsViewSpecialPage(pVM, pVCpu, GCPhys)))
             return pgmPhyIemGCphys2PtrNoLockReturnNoNothing(uTlbPhysRev, ppb, pfTlb, GCPhys, &PageCopy);
 
         /*
@@ -5617,7 +5619,8 @@ VMM_INT_DECL(int) PGMPhysIemGCPhys2Ptr(PVMCC pVM, PVMCPUCC pVCpu, RTGCPHYS GCPhy
             rc = VERR_PGM_PHYS_TLB_CATCH_WRITE;
         else if (   PGM_PAGE_IS_SPECIAL_ALIAS_MMIO(pPage)
                  || PGM_PAGE_GET_VMI_DENIED(pPage)   /* VBoxVMI: checked when bounce buffering. */
-                 || pVCpu->pgm.s.Vmi.fEmulating)
+                 || pVCpu->pgm.s.Vmi.fEmulating
+                 || pgmVmiIsViewSpecialPage(pVM, pVCpu, GCPhys))
             rc = VERR_PGM_PHYS_TLB_CATCH_ALL;
         else if (   !PGM_PAGE_HAS_ANY_HANDLERS(pPage)
                  || (fByPassHandlers && !PGM_PAGE_IS_MMIO(pPage)) )
@@ -5843,6 +5846,21 @@ VMM_INT_DECL(uint32_t) PGMPhysVmiGetPageAccess(PVMCPUCC pVCpu, RTGCPHYS GCPhys)
 VMM_INT_DECL(RTGCPHYS) PGMPhysVmiGetRemap(PVMCPUCC pVCpu, RTGCPHYS GCPhys)
 {
     return pgmVmiGetRemap(pVCpu->CTX_SUFF(pVM), pVCpu->pgm.s.Vmi.idView, GCPhys);
+}
+
+/**
+ * Whether IEM must not map a page directly for this vCPU: its non-Default Memory
+ * view remaps the page or (with the page-access intercept) restricts it.  The
+ * direct mapping is the Default view's page and would skip both.
+ */
+bool pgmVmiIsViewSpecialPage(PVMCC pVM, PVMCPUCC pVCpu, RTGCPHYS GCPhys)
+{
+    uint16_t const idView = pVCpu->pgm.s.Vmi.idView;
+    if (RT_LIKELY(idView == VMI_MEMORY_VIEW_DEFAULT))
+        return false;
+    GCPhys &= ~(RTGCPHYS)GUEST_PAGE_OFFSET_MASK;
+    return pgmVmiGetRemap(pVM, idView, GCPhys) != GCPhys
+        || (pVCpu->pgm.s.Vmi.fIntercept && pgmVmiGetPageAccess(pVM, idView, GCPhys) != VMI_PAGE_ACCESS_RWX);
 }
 
 

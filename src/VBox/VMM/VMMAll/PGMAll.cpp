@@ -2432,6 +2432,8 @@ int pgmVmiSwitchEptView(PVMCPU pVCpu, uint16_t idView, bool fIntercept)
     bool const fOldIntercept = pVCpu->pgm.s.Vmi.fIntercept;
     pVCpu->pgm.s.Vmi.idView = idView;
     pVCpu->pgm.s.Vmi.fIntercept = fIntercept;
+    /* IEM's direct page mappings depend on the view and the intercept (pgmVmiIsViewSpecialPage). */
+    IEMTlbInvalidateAll(pVCpu);
     if (pVCpu->pgm.s.enmShadowMode == PGMMODE_EPT && pOldRoot)
     {
         RTGCPHYS GCPhysRoot = RT_BIT_64(63);
