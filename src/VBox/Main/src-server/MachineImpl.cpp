@@ -13128,6 +13128,7 @@ void SessionMachine::i_saveStateHandler(SaveStateTask &task)
         }
         else
         {
+            ErrorInfoKeeper eik; // do not lose the VM process's error in the calls below
             // On failure, set the state to the state we had at the beginning.
             i_setMachineState(task.m_machineStateBackup);
             i_updateMachineStateOnClient();
