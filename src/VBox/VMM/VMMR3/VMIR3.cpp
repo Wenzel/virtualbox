@@ -158,6 +158,8 @@ typedef struct VMIR3
     uint32_t        iEventWrite;
     /** Number of pending events. */
     uint32_t        cEvents;
+    /** Set by VMIR3Reset: send VMI_MSG_VM_RESET instead of events and end the session. */
+    bool            fReset;
     /** Per-vCPU event state, cCpus entries. */
     PVMIR3CPU       paCpus;
     /** Allocation state of the startup-reserved Hidden pages. */
@@ -867,6 +869,7 @@ static void vmiR3CleanupSession(PVMIR3 pThis)
     RTSemFastMutexRequest(pThis->hMtxEvents);
     pThis->cEvents = 0;
     pThis->iEventRead = pThis->iEventWrite;
+    pThis->fReset = false;
     RTSemFastMutexRelease(pThis->hMtxEvents);
     if (pThis->fHold)
         vmiR3Unhold(pThis);
@@ -2030,6 +2033,56 @@ static void vmiR3Wakeup(PVMIR3 pThis)
 
 
 /**
+ * Ends the client's session at a VM reset.
+ *
+ * Called by every EMT in the reset rendezvous, which runs them one after the
+ * other with EMT(0) last, before the VM components reset.  The intercepts,
+ * Memory views, Remaps and page access restrictions are the previous boot's:
+ * kept, a Remap with a stale int3 or an intercept nobody handles would break
+ * the new boot.  Each EMT clears its own vCPU (a parked one returns
+ * VINF_EM_RESET from the rendezvous and stops waiting); EMT(0) then removes the
+ * VM-wide state before PGM resets the RAM, and has the server thread send
+ * VMI_MSG_VM_RESET and disconnect, which undoes the rest like any disconnect
+ * (the pause, the Hidden page allocations, Memory views enabled).
+ *
+ * @param   pVM     The cross context VM structure.
+ * @param   pVCpu   The cross context virtual CPU structure of the calling EMT.
+ */
+VMMR3_INT_DECL(void) VMIR3Reset(PVM pVM, PVMCPU pVCpu)
+{
+    PVMIR3 const pThis = (PVMIR3)pVM->pUVM->vm.s.pvVMI;
+    if (!pThis || !pThis->fHandshaked)
+        return;
+    vmiR3ClearOnEmt(pVM, pThis);
+    if (pVCpu->idCpu != 0)
+        return;
+#ifdef VBOX_VMM_TARGET_X86
+    /* The other EMTs wait in the rendezvous, as for the page access request itself. */
+    VMIR3PAGEACCESSSET Req = { VMI_MEMORY_VIEW_DEFAULT, NIL_RTGCPHYS, VMI_PAGE_ACCESS_RWX, VINF_SUCCESS };
+    vmiR3PageAccessSetRendezvous(pVM, pVCpu, &Req);
+#endif
+    RTSemFastMutexRequest(pThis->hMtxEvents);
+    pThis->cEvents    = 0; /* Events of vCPUs the reset released. */
+    pThis->iEventRead = pThis->iEventWrite;
+    pThis->fReset     = true;
+    RTSemFastMutexRelease(pThis->hMtxEvents);
+    vmiR3Wakeup(pThis);
+    LogRel(("VMI: VM reset, ending the client's session\n"));
+}
+
+
+/**
+ * Whether a client is connected, for refusing to save the VM state: the
+ * session's state is not part of it.
+ */
+VMMR3_INT_DECL(bool) VMIR3IsClientConnected(PUVM pUVM)
+{
+    PVMIR3 const pThis = (PVMIR3)pUVM->vm.s.pvVMI;
+    return pThis && pThis->fdClient >= 0;
+}
+
+
+/**
  * Reports a VBoxVMI event and parks the calling EMT until the client replies.
  *
  * Called by EM's debug loop on the event's EMT.  The parked EMT still serves
@@ -2823,13 +2876,20 @@ static bool vmiR3HandleMsg(PVMIR3 pThis)
 }
 
 
-/** Only the server thread writes the socket, in event occurrence order. */
+/** Only the server thread writes the socket, in event occurrence order.
+ *  @returns false if the client must be disconnected: a send failed or the VM was reset. */
 static bool vmiR3SendEvents(PVMIR3 pThis)
 {
     for (;;)
     {
         VMIEVENT Event;
         RTSemFastMutexRequest(pThis->hMtxEvents);
+        if (pThis->fReset)
+        {
+            RTSemFastMutexRelease(pThis->hMtxEvents);
+            vmiR3Send(pThis->fdClient, 0, VMI_MSG_VM_RESET, 0, VINF_SUCCESS, NULL, 0);
+            return false;
+        }
         if (!pThis->cEvents)
         {
             RTSemFastMutexRelease(pThis->hMtxEvents);

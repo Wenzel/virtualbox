@@ -1,4 +1,4 @@
-# VBoxVMI protocol, version 11
+# VBoxVMI protocol, version 12
 
 VBoxVMI is the virtual machine introspection protocol served by a VirtualBox VM
 process built with `VBOX_WITH_VMI` (see `VBoxVMI-design.md`). The C definitions
@@ -69,6 +69,8 @@ connection. An event has `fFlags` and `rc` zero.
 | `0x0014` | `VMI_MSG_MEMORY_VIEW_REMAP` | see Memory views | 9 |
 | `0x0015` | `VMI_MSG_HIDDEN_PAGE_ALLOC` | see Hidden pages | 9 |
 | `0x0016` | `VMI_MSG_HIDDEN_PAGE_FREE` | see Hidden pages | 9 |
+| `0x001a` | `VMI_MSG_INJECT_PAGE_FAULT` | see Page-fault injection | 6 |
+| `0x001b` | `VMI_MSG_VM_RESET` | empty (server to client only) | 12 |
 
 Any other type is answered with `VERR_NOT_SUPPORTED` (-37) and an empty body;
 the connection stays up.
@@ -80,7 +82,7 @@ the connection stays up.
 | Offset | Size | Field        | Value |
 |-------:|-----:|--------------|-------|
 | 0      | 4    | `u32Magic`   | `0x494d5642`, the bytes `"BVMI"` |
-| 4      | 4    | `u32Version` | Protocol version of the sender, `11` |
+| 4      | 4    | `u32Version` | Protocol version of the sender, `12` |
 | 8      | 4    | `cVmiHiddenPages` | Hidden page pool size (greeting only), 0 if none |
 | 12     | 4    | `u32Reserved` | 0 |
 
@@ -247,7 +249,10 @@ parked vCPUs are cleaned up first.
 ## vCPU count
 
 `VMI_MSG_VCPU_COUNT` returns the VM's number of vCPUs, fixed for the VM's
-lifetime. vCPUs are numbered from 0.
+lifetime. vCPUs are numbered from 0. With CPU hot-plug enabled it is the
+maximum: unplugged vCPUs are counted and keep their intercepts across an
+unplug and a plug (VirtualBox resets an unplugged vCPU, which then waits for
+its startup IPI). No event reports hot-plug.
 
 Request body: empty (anything else: `VERR_INVALID_PARAMETER`, connection kept).
 
@@ -658,6 +663,25 @@ only through Remaps, absent from the RAM ranges VBoxVMI reports. Fails with
 `VMI_MSG_HIDDEN_PAGE_FREE` frees a Hidden page. Request body: one `u64`, the page
 number. Reply body: empty.
 
+## VM reset
+
+A VM reset (guest reboot, `VBoxManage controlvm reset`, triple fault) ends the
+session. Before the VM components reset, the server removes every intercept,
+page access restriction, Memory view, Remap and Hidden page allocation of the
+session, switches every vCPU to the Default view and releases Parked vCPUs
+(their pending events are dropped); a held or client-owned pause is undone as
+on a disconnect. The new boot thus runs uninstrumented. The server then sends
+`VMI_MSG_VM_RESET` (`idReq` 0, `fFlags` 0, `rc` 0, empty body) and closes the
+connection; replies to requests still in flight are not sent. To introspect
+the new boot, connect again.
+
+## Saved state
+
+VBoxVMI state is not part of a saved state. While a client is connected,
+saving the VM state (save state, snapshot of a running or paused VM, teleport)
+fails with `VERR_VM_SAVE_STATE_NOT_ALLOWED` (-1913) and the VM goes on running
+as before; disconnect the client first.
+
 ## Disconnecting
 
 Either side may close the socket at any time. The server then accepts the next
@@ -698,3 +722,5 @@ client.
   the vCPU's page access restrictions lifted, the fallback for a refused
   emulation); emulation replies run REP string instructions with all their
   iterations instead of refusing them.
+- Version 12: `VMI_MSG_VM_RESET`: a VM reset clears the session's state and
+  ends the session; saving the VM state is refused while a client is connected.

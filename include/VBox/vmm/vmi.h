@@ -57,7 +57,7 @@ RT_C_DECLS_BEGIN
 /** Protocol magic, the bytes "BVMI" on the wire. */
 #define VMI_MAGIC                   UINT32_C(0x494d5642)
 /** Protocol version.  Client and server must match exactly. */
-#define VMI_VERSION                 UINT32_C(11)
+#define VMI_VERSION                 UINT32_C(12)
 /** Maximum size of a message, header included. */
 #define VMI_MSG_SIZE_MAX            _64K
 
@@ -128,6 +128,10 @@ RT_C_DECLS_BEGIN
 /** Inject a page fault into a parked vCPU without releasing it.
  *  Request body: VMIINJECTPAGEFAULT. Reply body: empty. */
 #define VMI_MSG_INJECT_PAGE_FAULT   UINT16_C(0x001a)
+/** The VM was reset: the server cleared the session's state and closes the
+ *  connection after this message.  Server to client, request ID zero.
+ *  Body: empty. */
+#define VMI_MSG_VM_RESET            UINT16_C(0x001b)
 /** @} */
 
 /** @name Message flags (VMIMSGHDR::fFlags)
@@ -492,6 +496,8 @@ VMMR3_INT_DECL(int)  VMIR3Create(PUVM pUVM, void **ppvVmi);
 VMMR3_INT_DECL(void) VMIR3Terminate(PUVM pUVM, void *pvVmi);
 VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKind);
 VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3CompleteFastStep(PVM pVM, PVMCPU pVCpu);
+VMMR3_INT_DECL(void) VMIR3Reset(PVM pVM, PVMCPU pVCpu);
+VMMR3_INT_DECL(bool) VMIR3IsClientConnected(PUVM pUVM);
 #endif
 
 /** @} */

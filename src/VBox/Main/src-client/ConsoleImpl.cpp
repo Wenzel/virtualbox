@@ -7715,6 +7715,13 @@ HRESULT Console::i_saveState(Reason_T aReason, const ComPtr<IProgress> &aProgres
                     ptrVM.vtable()->pfnVMR3Resume(ptrVM.rawUVM(), VMRESUMEREASON_STATE_RESTORED);
                     alock.acquire();
                 }
+#ifdef VBOX_WITH_VMI
+                if (vrc == VERR_VM_SAVE_STATE_NOT_ALLOWED) /* VMR3Save refuses while a VBoxVMI client is connected. */
+                    hrc = setErrorBoth(VBOX_E_INVALID_VM_STATE, vrc,
+                                       tr("Cannot save the machine state while a VBoxVMI introspection client is connected to the VM; disconnect the client first (%Rrc)"),
+                                       vrc);
+                else
+#endif
                 hrc = setErrorBoth(E_FAIL, vrc, tr("Failed to save the machine state to '%s' (%Rrc)"),
                                    aStateFilePath.c_str(), vrc);
             }

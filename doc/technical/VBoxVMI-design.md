@@ -563,6 +563,45 @@ A pause that merely found the VM paused is not owned. A resume by any actor
 ends ownership, so an external resume followed by an external pause is left
 paused when the client disconnects.
 
+## VM reset, saved state and CPU hot-plug
+
+None of the session's state (intercepts, Memory views, Remaps, page access
+restrictions, the `VmiPages` tree and its ring-0 hash table, Hidden page
+allocations) is in the saved state, and PGM's reset doesn't know it. Rather
+than saving it or carrying it into a new boot, a reset or a save ends or
+refuses the session.
+
+- **Reset.** `vmR3HardReset` and `vmR3SoftReset` call `VMIR3Reset` on every
+  EMT, before the components reset. Each EMT runs `vmiR3ClearOnEmt` for its
+  own vCPU (intercepts off, Default view, stepping off); a Parked vCPU is in
+  that rendezvous and leaves its park with `VINF_EM_RESET`. EMT(0), last,
+  removes every restriction and destroys `VmiPages` and the hash table with
+  `vmiR3PageAccessSetRendezvous` (the other EMTs wait in the reset
+  rendezvous, as in its own), so PGM resets RAM with no VBoxVMI state left.
+  It then drops the pending events and sets `fReset`; the server thread
+  sends `VMI_MSG_VM_RESET` instead of events and disconnects, and the normal
+  cleanup undoes the rest (pause, Hidden page allocations, Memory views
+  enabled). Keeping the session was rejected: the client's breakpoints,
+  Remaps and guest addresses describe the previous boot, and the reproduction
+  showed DRAKVUF silently attached to a rebooted guest with no working trap.
+- **Saved state.** `vmR3Save`, on EMT(0) before the state changes, refuses
+  with `VERR_VM_SAVE_STATE_NOT_ALLOWED` while a client is connected (save
+  state, snapshots, teleport); Main reports it as a VBoxVMI error, and a
+  failed save leaves the VM running (or resumes the pause Main made for it).
+  Saving the state was rejected: a restored session would need the client's
+  side too, which is gone by then. Without the refusal, a save state dropped
+  the client with the VM, and a live snapshot with DRAKVUF attached ended in
+  a guru meditation (`VERR_VMX_INVALID_GUEST_STATE` on both vCPUs) that also
+  left the VM's configuration referring to an unfinished snapshot disk. A
+  client connecting while a save is already running is not refused.
+- **CPU hot-plug.** VirtualBox creates the maximum number of vCPUs at VM
+  creation, so `VMI_MSG_VCPU_COUNT` already counts unplugged ones and nothing
+  goes stale; an unplug resets the vCPU (`vmR3HotUnplugCpu`) but leaves its
+  VBoxVMI intercepts, so it is reported again once replugged. Main unplugs a
+  vCPU only after the guest ejected it, i.e. while it is offline. Refusing
+  hot-plug in the VMM would not help: Main notifies the guest before calling
+  `VMR3HotUnplugCpu` and ignores `VMR3HotPlugCpu`'s status.
+
 ## Why a Unix socket and not shared memory
 
 The predecessor (icebox's FDP) used shared memory. A socket gives connection

@@ -1690,6 +1690,14 @@ static DECLCALLBACK(int) vmR3Save(PVM pVM, uint32_t cMsMaxDowntime, const char *
     AssertPtr(ppSSM);
     *ppSSM = NULL;
 
+#ifdef VBOX_WITH_VMI
+    /* Restored, the VM would lack the client's intercepts, Memory views and page access
+       restrictions; a live save under them ended in a guru meditation (VERR_VMX_INVALID_GUEST_STATE). */
+    if (VMIR3IsClientConnected(pVM->pUVM))
+        return VMSetError(pVM, VERR_VM_SAVE_STATE_NOT_ALLOWED, RT_SRC_POS,
+                          N_("A VBoxVMI introspection client is connected to the VM: its state cannot be saved. Disconnect the client first"));
+#endif
+
     /*
      * Change the state and perform/start the saving.
      */
@@ -2598,6 +2606,9 @@ static DECLCALLBACK(VBOXSTRICTRC) vmR3SoftReset(PVM pVM, PVMCPU pVCpu, void *pvU
 
     /* Reset the VCpu state. */
     VMCPU_ASSERT_STATE(pVCpu, VMCPUSTATE_STARTED);
+#ifdef VBOX_WITH_VMI
+    VMIR3Reset(pVM, pVCpu);
+#endif
 
     /*
      * Soft reset the VM components.
@@ -2692,6 +2703,11 @@ static DECLCALLBACK(VBOXSTRICTRC) vmR3HardReset(PVM pVM, PVMCPU pVCpu, void *pvU
 
     /* Clear all pending forced actions. */
     VMCPU_FF_CLEAR_MASK(pVCpu, VMCPU_FF_ALL_MASK & ~VMCPU_FF_REQUEST);
+
+#ifdef VBOX_WITH_VMI
+    /* Before PGM resets the RAM: the client's state is the previous boot's. */
+    VMIR3Reset(pVM, pVCpu);
+#endif
 
     /*
      * Reset the VM components.
