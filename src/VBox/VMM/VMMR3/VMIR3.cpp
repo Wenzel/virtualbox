@@ -2423,14 +2423,25 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3RemapRendezvous(PVM pVM, PVMCPU pVCpu, vo
         PPGMVMIPAGE pVmiPage;
         pRemap->rc = vmiR3GetViewPage(pVM, GCPhys,
                                       pRemap->Req.idTargetPage != VMI_REMAP_RESTORE_PAGE, &pVmiPage);
+        uint16_t const idView = pRemap->Req.idView;
+        /* Like Xen's change_gfn, applying or restoring a Remap also lifts the page's restriction in the view. */
         if (RT_SUCCESS(pRemap->rc) && pVmiPage
-            && pVmiPage->aidRemap[pRemap->Req.idView] != pRemap->Req.idTargetPage)
+            && (pVmiPage->aidRemap[idView] != pRemap->Req.idTargetPage || pVmiPage->afDenied[idView]))
         {
-            uint64_t const idOldTarget = pVmiPage->aidRemap[pRemap->Req.idView];
-            pVmiPage->aidRemap[pRemap->Req.idView] = pRemap->Req.idTargetPage;
+            uint64_t const idOldTarget = pVmiPage->aidRemap[idView];
+            pVmiPage->aidRemap[idView] = pRemap->Req.idTargetPage;
+            if (pVmiPage->afDenied[idView])
+            {
+                pVmiPage->afDenied[idView] = 0;
+                pVM->pgm.s.cVmiRestrictedPages--;
+                ASMAtomicDecU32(&pVM->dbgf.s.cVmiIntercepts);
+            }
             PPGMVMIPAGEHASH pEntry = pgmVmiHashLookup(pVM, pVmiPage->Core.Key, false);
             if (pEntry)
-                pEntry->aidRemap[pRemap->Req.idView] = pRemap->Req.idTargetPage;
+            {
+                pEntry->aidRemap[idView] = pRemap->Req.idTargetPage;
+                pEntry->afDenied[idView] = 0;
+            }
             /* Step 2: Targeted flush on source page and old target page */
             bool fFlushTLBs = false;
             if (idOldTarget != VMI_REMAP_RESTORE_PAGE)
@@ -2559,6 +2570,13 @@ static bool vmiR3HandleMemoryView(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
                 || (Remap.Req.idTargetPage != VMI_REMAP_RESTORE_PAGE
                     && Remap.Req.idTargetPage > (UINT64_MAX >> GUEST_PAGE_SHIFT)))
                 rc = VERR_INVALID_PARAMETER;
+            else if (   Remap.Req.idTargetPage != VMI_REMAP_RESTORE_PAGE
+                     && pVM->pgm.s.cVmiHiddenPages
+                     && Remap.Req.idTargetPage - (pVM->pgm.s.GCPhysVmiHidden >> GUEST_PAGE_SHIFT)
+                        < pVM->pgm.s.cVmiHiddenPages
+                     && !pThis->pbHiddenAllocated[  Remap.Req.idTargetPage
+                                                  - (pVM->pgm.s.GCPhysVmiHidden >> GUEST_PAGE_SHIFT)])
+                rc = VERR_PGM_PHYS_PAGE_RESERVED; /* a Hidden page the client hasn't allocated */
             else
             {
                 Remap.rc = VINF_SUCCESS;
