@@ -159,14 +159,24 @@ int emR3NemHandleRC(PVM pVM, PVMCPU pVCpu, int rc)
 
         case VINF_EM_RAW_GUEST_TRAP:
         case VINF_EM_RAW_EMULATE_INSTR:
-            AssertMsg(!TRPMHasTrap(pVCpu), ("trap=%#x\n", TRPMGetTrapNo(pVCpu))); /* We're directly executing instructions below without respecting any pending traps! */
 #if defined(EMHANDLERC_WITH_HM) && defined(VBOX_WITH_VMI) && defined(VBOX_VMM_TARGET_X86)
             if (rc == VINF_EM_RAW_EMULATE_INSTR && PGMR3VmiSyncViewMiss(pVCpu))
             {
                 rc = VINF_SUCCESS; /* A non-Default Memory view's EPT entry synced: resume in hardware. */
                 break;
             }
+            if (rc == VINF_EM_RAW_EMULATE_INSTR && TRPMHasTrap(pVCpu))
+            {
+                /* A view miss ring-3 cannot sync either, while delivering an event: IEM delivers the
+                   event.  Executing the instruction first would run it before the event, and with IF
+                   cleared (CLI) the event's injection fails the VM-entry. */
+                CPUM_IMPORT_EXTRN_RET(pVCpu, IEM_CPUMCTX_EXTRN_XCPT_MASK);
+                IEMTlbInvalidateAll(pVCpu);
+                rc = VBOXSTRICTRC_VAL(IEMInjectTrpmEvent(pVCpu));
+                break;
+            }
 #endif
+            AssertMsg(!TRPMHasTrap(pVCpu), ("trap=%#x\n", TRPMGetTrapNo(pVCpu))); /* We're directly executing instructions below without respecting any pending traps! */
             rc = emR3ExecuteInstruction(pVM, pVCpu, "EMUL: ");
             break;
 
