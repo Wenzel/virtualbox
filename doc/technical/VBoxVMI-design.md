@@ -466,9 +466,12 @@ invoke arbitrary callbacks that can mutate VM/device state, which restoring
 registers and RAM cannot undo if the instruction later fails. Port I/O,
 privileged and interrupt instructions other than one-byte int3 are likewise
 refused before irreversible effects; int3 goes through DBGF/VBoxVMI's normal
-breakpoint path. REP-prefixed instructions are refused because IEM may successfully
-complete only one iteration, which would unpark midway through the instruction.
-These refusals return `VERR_NOT_SUPPORTED` with the vCPU parked. Restrictions
+breakpoint path. REP-prefixed string instructions are emulated with all their
+iterations (IEM is called until RIP moves past the instruction, up to 64K iterations;
+past that bound the instruction stays interrupted between iterations, as on hardware,
+and the guest resumes it). The refusals return `VERR_NOT_SUPPORTED` with the vCPU
+parked; a client may then reply `VMI_EVENT_REPLY_F_UNRESTRICTED_STEP` to run the
+instruction natively with the restrictions lifted for that one step. Restrictions
 still SET/GET and trap on every RAM page regardless of handler type.
 
 ## Memory views
