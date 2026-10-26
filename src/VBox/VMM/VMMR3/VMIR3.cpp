@@ -1818,13 +1818,34 @@ static int vmiR3Emulate(PVMCPU pVCpu, uint32_t uAction, uint8_t const *pbData, u
      * VM state that a RAM journal cannot restore after an IEM failure.
      */
     DISSTATE Dis;
+    RT_ZERO(Dis); /* pCurInstr stays NULL if disassembly fails */
     unsigned cbInstr = 0;
     int rcDis;
     if (uAction == VMI_EVENT_REPLY_EMULATE_INSN)
         rcDis = DISInstrWithPrefetchedBytes((RTUINTPTR)CPUMGetGuestFlatPC(pVCpu), CPUMGetGuestDisMode(pVCpu),
                                            DISOPTYPE_ALL, pbData, cbData, NULL, NULL, &Dis, &cbInstr);
     else
-        rcDis = EMInterpretDisasCurrent(pVCpu, &Dis, &cbInstr);
+    {
+        /* The bytes IEM will fetch: through the Active view's Remap (EMInterpretDisasCurrent reads
+           the source page), so an int3 or privileged instruction of a Remap target is classified as such. */
+        uint8_t abInstr[15];
+        size_t  cbRead = 0;
+        while (cbRead < sizeof(abInstr))
+        {
+            RTGCPHYS GCPhys;
+            if (RT_FAILURE(PGMPhysGCPtr2GCPhys(pVCpu, GCPtrRip + cbRead, &GCPhys)))
+                break;
+            GCPhys = PGMPhysVmiGetRemap(pVCpu, GCPhys);
+            size_t const cbChunk = RT_MIN(sizeof(abInstr) - cbRead, GUEST_PAGE_SIZE - (GCPhys & GUEST_PAGE_OFFSET_MASK));
+            if (RT_FAILURE(PGMPhysSimpleReadGCPhys(pVCpu->CTX_SUFF(pVM), &abInstr[cbRead], GCPhys, cbChunk)))
+                break;
+            cbRead += cbChunk;
+        }
+        rcDis = cbRead
+              ? DISInstrWithPrefetchedBytes((RTUINTPTR)GCPtrRip, CPUMGetGuestDisMode(pVCpu), DISOPTYPE_ALL,
+                                            abInstr, cbRead, NULL, NULL, &Dis, &cbInstr)
+              : VERR_PAGE_NOT_PRESENT;
+    }
     bool const fInt3 = Dis.pCurInstr && Dis.pCurInstr->uOpcode == OP_INT3;
     uint32_t const fUnsafe = DISOPTYPE_DANGEROUS | DISOPTYPE_PORTIO | DISOPTYPE_PRIVILEGED
                            | DISOPTYPE_INTERRUPT | DISOPTYPE_INHIBIT_IRQS;
