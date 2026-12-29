@@ -1,0 +1,55 @@
+name: Release
+
+# Pushing a vmi-v<VirtualBox version>-<package revision> tag publishes a release.
+# A manual run creates a draft release for the given tag name, without creating the tag.
+on:
+  push:
+    tags: ["vmi-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag name for the draft release, e.g. vmi-v7.2.97-1
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    uses: ./.github/workflows/deb.yml
+    with:
+      release_tag: ${{ inputs.tag || github.ref_name }}
+
+  release:
+    needs: packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            include/VBox/vmm
+            src/VBox/Installer/linux/container
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: virtualbox-deb-*
+          path: ${{ runner.temp }}/packages
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          src/VBox/Installer/linux/container/prepare-release.sh "$RUNNER_TEMP/packages" >"$RUNNER_TEMP/notes.md"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            mode=(--draft --target "$GITHUB_SHA")
+          else
+            mode=(--verify-tag)
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${mode[@]}" \
+            --title "VirtualBox VBoxVMI ${TAG#vmi-v}" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes \
+            "$RUNNER_TEMP"/packages/*.deb "$RUNNER_TEMP/packages/SHA256SUMS"
