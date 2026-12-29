@@ -2629,6 +2629,8 @@ class ToolCheck(CheckBase):
             sPath = g_oEnv['KBUILD_PATH'];
         if not sPath:
             sPath = os.path.join(g_sScriptPath, 'kBuild');
+            if not pathExists(os.path.join(sPath, 'bin')): # Git submodule, see above.
+                sPath = os.path.join(sPath, 'kBuild');
 
         if sPath:
             sPathBin = os.path.join(sPath, 'bin', self.enmBuildTarget + "." + self.enmBuildArch);
