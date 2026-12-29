@@ -599,7 +599,7 @@ static int vmiR3PageAccessLookup(PVM pVM, RTGCPHYS GCPhys, PPGMPAGE *ppPage)
 
 
 /** Frees one sparse Memory-view page while destroying the tree. */
-static DECLCALLBACK(int) vmiR3FreeViewPage(PAVLOGCPHYSNODECORE pNode, void *pvUser)
+static DECLCALLBACK(int) vmiR3FreeViewPage(PAVLGCPHYSNODECORE pNode, void *pvUser)
 {
     RT_NOREF(pvUser);
     MMR3HeapFree(pNode);
@@ -622,7 +622,7 @@ static void vmiR3ClearPageHash(PVM pVM)
 static int vmiR3GetViewPage(PVM pVM, RTGCPHYS GCPhys, bool fCreate, PPGMVMIPAGE *ppVmiPage)
 {
     RTGCPHYS const GCPhysPage = GCPhys & ~(RTGCPHYS)GUEST_PAGE_OFFSET_MASK;
-    *ppVmiPage = (PPGMVMIPAGE)RTAvloGCPhysGet(&pVM->pgm.s.VmiPages, GCPhysPage);
+    *ppVmiPage = (PPGMVMIPAGE)RTAvlGCPhysGet(&pVM->pgm.s.VmiPages, GCPhysPage);
     if (*ppVmiPage || !fCreate)
         return VINF_SUCCESS;
     *ppVmiPage = (PPGMVMIPAGE)MMR3HeapAllocZ(pVM, MM_TAG_PGM, sizeof(**ppVmiPage));
@@ -631,7 +631,7 @@ static int vmiR3GetViewPage(PVM pVM, RTGCPHYS GCPhys, bool fCreate, PPGMVMIPAGE 
     (*ppVmiPage)->Core.Key = GCPhysPage;
     for (uint32_t idView = 0; idView < VMI_MEMORY_VIEW_MAX; idView++)
         (*ppVmiPage)->aidRemap[idView] = VMI_REMAP_RESTORE_PAGE;
-    if (!RTAvloGCPhysInsert(&pVM->pgm.s.VmiPages, &(*ppVmiPage)->Core))
+    if (!RTAvlGCPhysInsert(&pVM->pgm.s.VmiPages, &(*ppVmiPage)->Core))
     {
         MMR3HeapFree(*ppVmiPage);
         return VERR_ALREADY_EXISTS;
@@ -698,7 +698,7 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3PageAccessSetRendezvous(PVM pVM, PVMCPU p
             ASMAtomicSubU32(&pVM->dbgf.s.cVmiIntercepts, pVM->pgm.s.cVmiRestrictedPages);
             pVM->pgm.s.cVmiRestrictedPages = 0;
         }
-        RTAvloGCPhysDestroy(&pVM->pgm.s.VmiPages, vmiR3FreeViewPage, pVM);
+        RTAvlGCPhysDestroy(&pVM->pgm.s.VmiPages, vmiR3FreeViewPage, pVM);
         vmiR3ClearPageHash(pVM);
         pReq->rc = VINF_SUCCESS;
     }
@@ -2384,7 +2384,7 @@ typedef struct VMIR3CLEARVIEW
 } VMIR3CLEARVIEW;
 
 /** Clears one view's state from a sparse page. */
-static DECLCALLBACK(int) vmiR3ClearViewPage(PAVLOGCPHYSNODECORE pNode, void *pvUser)
+static DECLCALLBACK(int) vmiR3ClearViewPage(PAVLGCPHYSNODECORE pNode, void *pvUser)
 {
     PPGMVMIPAGE pVmiPage = (PPGMVMIPAGE)pNode;
     VMIR3CLEARVIEW *pClear = (VMIR3CLEARVIEW *)pvUser;
@@ -2409,7 +2409,7 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3ClearViewRendezvous(PVM pVM, PVMCPU pVCpu
 {
     VMIR3CLEARVIEW Clear = { pVM, (uint16_t)(uintptr_t)pvUser };
     PGM_LOCK_VOID(pVM);
-    RTAvloGCPhysDoWithAll(&pVM->pgm.s.VmiPages, true, vmiR3ClearViewPage, &Clear);
+    RTAvlGCPhysDoWithAll(&pVM->pgm.s.VmiPages, true, vmiR3ClearViewPage, &Clear);
     pVM->pgm.s.cVmiPoolClears++;
     /* TODO #14: Optimize view destroy flush */
     pgmR3PoolClearAllRendezvous(pVM, pVCpu, NULL);

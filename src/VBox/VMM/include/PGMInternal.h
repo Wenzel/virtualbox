@@ -1220,7 +1220,7 @@ typedef PPGMPAGE *PPPGMPAGE;
 /** Sparse VBoxVMI state for one guest-physical page. */
 typedef struct PGMVMIPAGE
 {
-    AVLOGCPHYSNODECORE Core;
+    AVLGCPHYSNODECORE  Core;
     uint64_t           aidRemap[VMI_MEMORY_VIEW_MAX];
     uint8_t            afDenied[VMI_MEMORY_VIEW_MAX];
 } PGMVMIPAGE;
@@ -3365,8 +3365,9 @@ typedef struct PGM
     /** The number of pages with a VBoxVMI page access restriction
      * (PGMPAGE::u3VmiDeniedY), changed in an EMT rendezvous. */
     uint32_t                        cVmiRestrictedPages;
-    /** Sparse per-page VBoxVMI Memory-view state, keyed by page-aligned GPA. */
-    AVLOGCPHYSTREE                 VmiPages;
+    /** Sparse per-page VBoxVMI Memory-view state, keyed by page-aligned GPA (ring-3 only).
+     *  The nodes are on the ring-3 heap, out of reach of an offset based (AVLO) tree. */
+    R3PTRTYPE(AVLGCPHYSTREE)       VmiPages;
     /** Ring-3 mapping of the VBoxVMI page hash table, mirroring VmiPages for ring-0
      *  (written only in EMT rendezvous). */
     R3PTRTYPE(PPGMVMIPAGEHASH)     paVmiPageHashR3;

@@ -5796,8 +5796,8 @@ uint32_t pgmVmiGetPageAccess(PVMCC pVM, uint16_t idView, RTGCPHYS GCPhys)
     if (idView >= VMI_MEMORY_VIEW_MAX || !pVM->pgm.s.cVmiRestrictedPages)
         return VMI_PAGE_ACCESS_RWX;
 #ifdef IN_RING3
-    PPGMVMIPAGE pVmiPage = (PPGMVMIPAGE)RTAvloGCPhysGet(&pVM->pgm.s.VmiPages,
-                                                        GCPhys & ~(RTGCPHYS)GUEST_PAGE_OFFSET_MASK);
+    PPGMVMIPAGE pVmiPage = (PPGMVMIPAGE)RTAvlGCPhysGet(&pVM->pgm.s.VmiPages,
+                                                       GCPhys & ~(RTGCPHYS)GUEST_PAGE_OFFSET_MASK);
     return pVmiPage ? VMI_PAGE_ACCESS_RWX & ~pVmiPage->afDenied[idView] : VMI_PAGE_ACCESS_RWX;
 #else
     if (!pVM->pgm.s.paVmiPageHashR0 || pVM->pgm.s.fVmiPageHashFull)
@@ -5820,8 +5820,8 @@ RTGCPHYS pgmVmiGetRemap(PVMCC pVM, uint16_t idView, RTGCPHYS GCPhys)
     if (idView == VMI_MEMORY_VIEW_DEFAULT || idView >= VMI_MEMORY_VIEW_MAX)
         return GCPhys;
 #ifdef IN_RING3
-    PPGMVMIPAGE pVmiPage = (PPGMVMIPAGE)RTAvloGCPhysGet(&pVM->pgm.s.VmiPages,
-                                                        GCPhys & ~(RTGCPHYS)GUEST_PAGE_OFFSET_MASK);
+    PPGMVMIPAGE pVmiPage = (PPGMVMIPAGE)RTAvlGCPhysGet(&pVM->pgm.s.VmiPages,
+                                                       GCPhys & ~(RTGCPHYS)GUEST_PAGE_OFFSET_MASK);
     uint64_t const idTarget = pVmiPage ? pVmiPage->aidRemap[idView] : VMI_REMAP_RESTORE_PAGE;
 #else
     if (!pVM->pgm.s.paVmiPageHashR0 || pVM->pgm.s.fVmiPageHashFull)
