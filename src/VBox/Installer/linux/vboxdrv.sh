@@ -71,12 +71,13 @@ export VBOX_KBUILD_TYPE
 export USERNAME
 export USER=$USERNAME
 
-if test -n "${INSTALL_DIR}" && test -x "${INSTALL_DIR}/VirtualBox"; then
+# Look for VBoxSVC, which unlike the GUI is part of headless packages too.
+if test -n "${INSTALL_DIR}" && test -x "${INSTALL_DIR}/VBoxSVC"; then
     MODULE_SRC="${INSTALL_DIR}/src/vboxhost"
-elif test -x /usr/lib/virtualbox/VirtualBox; then
+elif test -x /usr/lib/virtualbox/VBoxSVC; then
     INSTALL_DIR=/usr/lib/virtualbox
     MODULE_SRC="/usr/share/virtualbox/src/vboxhost"
-elif test -x "${SCRIPT_DIR}/VirtualBox"; then
+elif test -x "${SCRIPT_DIR}/VBoxSVC"; then
     # Executing from the build directory
     INSTALL_DIR="${SCRIPT_DIR}"
     MODULE_SRC="${INSTALL_DIR}/src"
