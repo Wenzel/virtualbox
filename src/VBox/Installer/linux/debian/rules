@@ -379,7 +379,7 @@ binary: build $(if $(NOMODS),,$(bldbase)/modules-stamp)
 	# Python is deliberately not listed as a dependency (see also comment in the "control" file.
 	# It is expected that dh_gencontrol shows a warning "substitution variable ${python:Versions}
 	# used, but is not defined" because of this.
-	LD_LIBRARY_PATH=$(prefix)/usr/lib/virtualbox dh_shlibdeps --exclude=VBoxPython
+	LD_LIBRARY_PATH=$(prefix)/usr/lib/virtualbox:$$LD_LIBRARY_PATH dh_shlibdeps --exclude=VBoxPython
 	dh_gencontrol -- \
 	  -Valsa=$(if $(HEADLESS),,libasound2) \
 	  -Vpulse=$(if $(HEADLESS),,libpulse0) \
