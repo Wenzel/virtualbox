@@ -51,10 +51,11 @@ MY_DIR="${TARGET%/[!/]*}"
 #     done
 # )
 
-if test -f /usr/lib/virtualbox/VirtualBox &&
-    test -x /usr/lib/virtualbox/VirtualBox; then
+# Look for VBoxSVC, which unlike the GUI is part of headless packages too.
+if test -f /usr/lib/virtualbox/VBoxSVC &&
+    test -x /usr/lib/virtualbox/VBoxSVC; then
     INSTALL_DIR=/usr/lib/virtualbox
-elif test -f "${MY_DIR}/VirtualBox" && test -x "${MY_DIR}/VirtualBox"; then
+elif test -f "${MY_DIR}/VBoxSVC" && test -x "${MY_DIR}/VBoxSVC"; then
     INSTALL_DIR="${MY_DIR}"
 else
     echo "Could not find VirtualBox installation. Please reinstall."
