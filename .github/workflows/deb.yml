@@ -1,0 +1,49 @@
+name: Debian packages
+
+on:
+  push:
+    branches: [vmi/vboxvmi]
+  pull_request:
+    branches: [vmi/vboxvmi]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Release tag that sets the package version (empty for a snapshot version)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deb-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Ubuntu ${{ matrix.ubuntu }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["26.10", "24.04"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Build and test the packages
+        env:
+          UBUNTU: ${{ matrix.ubuntu }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: src/VBox/Installer/linux/container/build-deb.sh "$RUNNER_TEMP/packages"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: virtualbox-deb-ubuntu${{ matrix.ubuntu }}
+          path: ${{ runner.temp }}/packages/
+          if-no-files-found: error
+      - name: Disk usage
+        if: always()
+        run: df -h /
