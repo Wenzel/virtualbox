@@ -36,6 +36,7 @@
 # possible overrides:
 #  OSE=1            force VBOX_OSE
 #  NOPARALLEL=1     compile with -j1
+#  JOBS=<n>         compile with -j<n> (default: let kmk decide)
 #  LINUX=<dir>      compile vboxdrv against Linux found in <dir>
 #  VERBOSE=1        verbose build
 #  DEBUG=1          debug build
@@ -43,6 +44,7 @@
 #                   either the subversion rev [if available] or the build date)
 #  NODOCS=1         don't build docs, use precompiled UserManual*.pdf and
 #                   maybe UserManual*.qch and UserManual*.qhc from $(vboxroot)/prebuild
+#  WITHOUTDOCS=1    neither build nor package the documentation
 #  NOMODS=1         don't build any module
 #  NOQT=1           don't build the Qt GUI
 #  NOSDL=1          don't build VBoxSDL
@@ -51,6 +53,8 @@
 #  HEADLESS=1       build the headless version
 #  VNC=1            build VNC code
 #  NOWEBSVC=1       don't build the webservice API
+#  NOJAVA=1         don't build the Java bindings (implies no documentation build)
+#  WITHOUTADDITIONS=1  neither build nor package the Guest Additions
 #  STAGEDISO=<path> don't build the VBoxAdditions, use the precompiled .iso
 #  PKGDIR=<path>    where to store the final package(s)
 #  svn_revision=xxx do not depend on subversion being available, but use this
@@ -86,7 +90,7 @@ NOWEBSVC ?=
 EFI      ?= $(if $(wildcard $(vboxroot)/prebuild/VBoxEFI-x86.fd $(vboxroot)/prebuild/VBoxEFI-amd64.fd),1,)
 NODOCS   ?= $(if $(wildcard $(addprefix $(vboxroot)/prebuild/,UserManual*.pdf UserManual*.qch UserManual*.qhc)),1,)
 STAGEDISO ?= $(if $(wildcard $(vboxroot)/prebuild/VBoxGuestAdditions.iso),$(vboxroot)/prebuild,)
-NOWINE   := $(if $(STAGEDISO),1,$(ose))
+NOWINE   := $(if $(STAGEDISO)$(WITHOUTADDITIONS),1,$(ose))
 PYTHON   := $(firstword $(shell which python3) $(shell which python))
 
 DEBPKGFILES := changelog compat control dirs postinst postrm preinst prerm rules templates
@@ -133,7 +137,11 @@ ifneq ($(MAKECMDGOALS),clean)
 endif
 
 cfg_flags := $(if $(NOQT),--disable-qt,) \
-    $(if $(NOSDL),--disable-vboxsdl,) \
+    $(if $(NOSDL),--disable-sdl,) \
+    $(if $(NOWEBSVC),--disable-gsoap,) \
+    $(if $(NOJAVA),--disable-java,) \
+    $(if $(WITHOUTDOCS),--disable-docs,) \
+    $(if $(WITHOUTADDITIONS),--disable-additions,) \
     $(if $(ose),--ose,) $(if $(LINUX),--with-linux=$(LINUX),) \
     $(if $(HEADLESS),--build-headless,) \
     $(if $(DEBUG),--build-debug,) \
@@ -146,12 +154,14 @@ bld_flags := LOCALCFG=$(debroot)/debian/LocalConfig.kmk \
     PATH_OUT=$(builddir) \
     VBOX_WITHOUT_EXTPACK_PUEL_PACKING=1 \
     VBOX_WITHOUT_EXTPACK_VNC_PACKING=1 \
-    VBOX_WITH_VMSVGA3D=1 \
+    $(if $(HEADLESS),,VBOX_WITH_VMSVGA3D=1) \
     VBOX_DO_STRIP= \
     VBOX_PATH_PACKAGE_DOCS="/usr/share/doc/$(verpkg)" \
     VBOX_PACKAGE_DIST=$(debdist) \
     $(if $(svn_revision),VBOX_SVN_REV=$(svn_revision),) \
     $(if $(NODOCS),VBOX_WITH_DOCS=,) \
+    $(if $(WITHOUTDOCS),VBOX_WITHOUT_DOCS=1 VBOX_WITH_DOCS_PACKING=,) \
+    $(if $(WITHOUTADDITIONS),VBOX_WITHOUT_ADDITIONS=1 VBOX_WITH_ADDITIONS_PACKING=,) \
     $(if $(VERBOSE),--print-directory KBUILD_VERBOSE=2,--no-print-directory) \
     $(if $(STAGEDISO),VBOX_WITHOUT_ADDITIONS=1,)
 
@@ -165,7 +175,7 @@ $(bldbase)/configure-stamp:
 build: $(bldbase)/configure-stamp $(bldbase)/build-stamp
 $(bldbase)/build-stamp $(verfile): $(bldbase)/configure-stamp
 	dh_testdir
-	. $(bldbase)/env.sh && kmk -C $(vboxroot) $(bld_flags) $(if $(NOPARALLEL),-j1,) all
+	. $(bldbase)/env.sh && kmk -C $(vboxroot) $(bld_flags) $(if $(NOPARALLEL),-j1,$(if $(JOBS),-j$(JOBS),)) all
 	# Files from prebuild go to (builddir)/bin to be used during the
 	# packing stage, overriding what the build did/would produce.
 	$(if $(NODOCS),cp $(addprefix $(vboxroot)/prebuild/,UserManual*.pdf UserManual*.qch UserManual*.qhc) $(builddir)/bin,)
@@ -173,7 +183,7 @@ $(bldbase)/build-stamp $(verfile): $(bldbase)/configure-stamp
 	$(if $(EFI),cp $(vboxroot)/prebuild/VBoxEFI-amd64.fd $(builddir)/bin,)
 	mkdir -p $(builddir)/bin/additions
 	$(if $(STAGEDISO),cp $(STAGEDISO)/VBoxGuestAdditions.iso $(builddir)/bin/additions,)
-	. $(bldbase)/env.sh && kmk -C $(vboxroot) $(bld_flags) \
+	. $(bldbase)/env.sh && kmk -C $(vboxroot) $(bld_flags) $(if $(JOBS),-j$(JOBS),) \
 	    VBOX_NO_LINUX_RUN_INSTALLER=1 \
 	    VBOX_LNX_ADD_ARCHIVE.x86=$(builddir)/bin/additions/VBoxGuestAdditions-x86.tar.bz2 \
 	    VBOX_LNX_ADD_ARCHIVE.amd64=$(builddir)/bin/additions/VBoxGuestAdditions-amd64.tar.bz2 \
@@ -287,10 +297,12 @@ binary: build $(if $(NOMODS),,$(bldbase)/modules-stamp)
 	        fi; \
 	    fi; \
 	    done)
-	dh_installdocs $(addprefix $(archdir)/,UserManual*.pdf UserManual*.qch UserManual*.qhc LICENSE)
+	# The OSE build has no LICENSE file, and the manuals are missing with WITHOUTDOCS=1.
+	dh_installdocs $(if $(WITHOUTDOCS),,$(addprefix $(archdir)/,UserManual*.pdf UserManual*.qch UserManual*.qhc)) \
+	    $(if $(ose),$(vboxroot)/COPYING,$(archdir)/LICENSE)
 	# Remove User Manual duplicated files, only keep them under location which was used by dh_installdocs.
 	rm -f $(addprefix $(archdir)/,UserManual*.pdf UserManual*.qch UserManual*.qhc LICENSE)
-	mv $(addprefix $(archdir)/,additions/VBoxGuestAdditions.iso) $(prefix)/usr/share/$(package)
+	$(if $(WITHOUTADDITIONS),,mv $(archdir)/additions/VBoxGuestAdditions.iso $(prefix)/usr/share/$(package))
 	mv $(archdir) $(prefix)/usr/lib/$(package)
 	if [ -f $(prefix)/usr/lib/$(package)/libQt6CoreVBox.so.6 ]; then \
 	    $(vboxroot)/tools/linux.$(chrarch)/bin/chrpath \
