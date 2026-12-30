@@ -647,7 +647,6 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3PageAccessSetRendezvous(PVM pVM, PVMCPU p
     PGM_LOCK_VOID(pVM);
     bool fChanged = false;
     bool fFlushTLBs = false;
-    bool fDefaultViewSinglePage = false;
     PPGMPAGE pPageForFlush = NULL;
     RTGCPHYS GCPhysForFlush = NIL_RTGCPHYS;
     if (pReq->GCPhys == NIL_RTGCPHYS)
@@ -709,7 +708,6 @@ static DECLCALLBACK(VBOXSTRICTRC) vmiR3PageAccessSetRendezvous(PVM pVM, PVMCPU p
                 if (pReq->idView == VMI_MEMORY_VIEW_DEFAULT)
                 {
                     PGM_PAGE_SET_VMI_DENIED(pPage, fDenied);
-                    fDefaultViewSinglePage = true;
                     pPageForFlush = pPage;
                     GCPhysForFlush = pReq->GCPhys;
                 }
