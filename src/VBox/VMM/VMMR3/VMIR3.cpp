@@ -456,6 +456,43 @@ static int vmiR3Hold(PVMIR3 pThis)
 }
 
 #ifdef VBOX_VMM_TARGET_X86
+/** Finds an MSR write intercept entry; returns the entry count if absent. */
+static uint32_t vmiR3FindMsr(PVMCPU pVCpu, uint32_t idMsr)
+{
+    uint32_t iMsr = 0;
+    while (iMsr < pVCpu->hm.s.Vmi.cMsrs && pVCpu->hm.s.Vmi.aMsrs[iMsr].idMsr != idMsr)
+        iMsr++;
+    return iMsr;
+}
+
+
+/**
+ * Whether an intercept is set on the calling EMT's vCPU.
+ *
+ * @param   pVCpu   The cross context virtual CPU structure of the calling EMT.
+ * @param   uKind   The intercept, VMI_INTERCEPT_XXX (validated).
+ * @param   uReg    The control register (0, 3, 4) or MSR index; ignored otherwise.
+ */
+static bool vmiR3IsIntercepted(PVMCPU pVCpu, uint32_t uKind, uint32_t uReg)
+{
+    switch (uKind)
+    {
+        case VMI_INTERCEPT_BREAKPOINT:  return pVCpu->dbgf.s.fVmiBreakpoint;
+        case VMI_INTERCEPT_SINGLESTEP:  return pVCpu->dbgf.s.fVmiSingleStep;
+        case VMI_INTERCEPT_CR_WRITE:    return RT_BOOL(pVCpu->hm.s.Vmi.fCrWrites & RT_BIT_32(uReg));
+        /* An unrestricted step lifts it for one instruction only. */
+        case VMI_INTERCEPT_PAGE_ACCESS: return pVCpu->pgm.s.Vmi.fIntercept || pVCpu->dbgf.s.fVmiFastStepUnrestricted;
+        case VMI_INTERCEPT_CPUID:       return pVCpu->hm.s.Vmi.fCpuidIntercept;
+        case VMI_INTERCEPT_DEBUG:       return pVCpu->dbgf.s.fVmiDebug;
+        default:
+        {
+            uint32_t const iMsr = vmiR3FindMsr(pVCpu, uReg);
+            return iMsr < pVCpu->hm.s.Vmi.cMsrs && (pVCpu->hm.s.Vmi.aMsrs[iMsr].fFlags & HM_VMI_MSR_F_ACTIVE);
+        }
+    }
+}
+
+
 /**
  * Changes an intercept on its vCPU's EMT, serialized with debugger attach.
  *
@@ -471,24 +508,7 @@ static int vmiR3Hold(PVMIR3 pThis)
 static DECLCALLBACK(int) vmiR3InterceptOnEmt(PVM pVM, uint32_t uKind, uint32_t uReg, bool fSet)
 {
     PVMCPU pVCpu = VMMGetCpu(pVM);
-    uint32_t iMsr = 0;
-    bool fIsSet;
-    switch (uKind)
-    {
-        case VMI_INTERCEPT_BREAKPOINT: fIsSet = pVCpu->dbgf.s.fVmiBreakpoint; break;
-        case VMI_INTERCEPT_SINGLESTEP: fIsSet = pVCpu->dbgf.s.fVmiSingleStep; break;
-        case VMI_INTERCEPT_CR_WRITE:   fIsSet = RT_BOOL(pVCpu->hm.s.Vmi.fCrWrites & RT_BIT_32(uReg)); break;
-        /* An unrestricted step lifts it for one instruction only. */
-        case VMI_INTERCEPT_PAGE_ACCESS: fIsSet = pVCpu->pgm.s.Vmi.fIntercept || pVCpu->dbgf.s.fVmiFastStepUnrestricted; break;
-        case VMI_INTERCEPT_CPUID:      fIsSet = pVCpu->hm.s.Vmi.fCpuidIntercept; break;
-        case VMI_INTERCEPT_DEBUG:      fIsSet = pVCpu->dbgf.s.fVmiDebug; break;
-        default:
-            while (iMsr < pVCpu->hm.s.Vmi.cMsrs && pVCpu->hm.s.Vmi.aMsrs[iMsr].idMsr != uReg)
-                iMsr++;
-            fIsSet = iMsr < pVCpu->hm.s.Vmi.cMsrs && (pVCpu->hm.s.Vmi.aMsrs[iMsr].fFlags & HM_VMI_MSR_F_ACTIVE);
-            break;
-    }
-    if (fIsSet == fSet)
+    if (vmiR3IsIntercepted(pVCpu, uKind, uReg) == fSet)
         return VINF_SUCCESS;
     if (fSet && pVM->dbgf.s.fAttached)
         return VERR_DBGF_ALREADY_ATTACHED;
@@ -540,6 +560,8 @@ static DECLCALLBACK(int) vmiR3InterceptOnEmt(PVM pVM, uint32_t uKind, uint32_t u
             break;
 #endif
         default:
+        {
+            uint32_t const iMsr = vmiR3FindMsr(pVCpu, uReg);
             if (fSet)
             {
                 if (iMsr == pVCpu->hm.s.Vmi.cMsrs)
@@ -557,6 +579,7 @@ static DECLCALLBACK(int) vmiR3InterceptOnEmt(PVM pVM, uint32_t uKind, uint32_t u
                 pVCpu->hm.s.Vmi.aMsrs[iMsr].fFlags &= ~HM_VMI_MSR_F_ACTIVE; /* Ring-0 restores the bitmap, drops the entry. */
             ASMAtomicUoOrU64(&pVCpu->hm.s.fCtxChanged, HM_CHANGED_GUEST_OTHER_MSRS);
             break;
+        }
     }
     if (fSet)
         ASMAtomicIncU32(&pVM->dbgf.s.cVmiIntercepts);
@@ -798,9 +821,12 @@ static DECLCALLBACK(int) vmiR3ClearOnEmt(PVM pVM, PVMIR3 pThis)
     vmiR3InterceptOnEmt(pVM, VMI_INTERCEPT_DEBUG, 0, false);
     pVCpu->dbgf.s.fVmiFastStep = false;
     pVCpu->dbgf.s.fSingleSteppingRaw = false;
-    pVCpu->dbgf.s.fVmiStepped = false;
+    /* fVmiStepped stays set: EM may still have to handle a VINF_EM_DBG_STEPPED, see DBGFCPU. */
     if (pVCpu->pgm.s.Vmi.idView != VMI_MEMORY_VIEW_DEFAULT)
+    {
         pgmVmiSwitchEptView(pVCpu, VMI_MEMORY_VIEW_DEFAULT, false);
+        ASMAtomicUoOrU64(&pVCpu->hm.s.fCtxChanged, HM_CHANGED_GUEST_CR3);
+    }
     pVCpu->hm.s.Vmi.fSkipHit = false;
     pThis->paCpus[pVCpu->idCpu].fParked = false;
 #else
@@ -2133,6 +2159,12 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
     PVMIR3 pThis = (PVMIR3)pVM->pUVM->vm.s.pvVMI;
     if (!pThis || !pThis->fHandshaked)
         return VINF_EM_RESCHEDULE; /* A pending write or access re-executes, its intercept is cleared already. */
+#ifdef VBOX_VMM_TARGET_X86
+    /* Cleared after the VM-exit, before EM got here: re-execute too.  At a disconnect fHandshaked is
+       still set then, and the vCPU would park for a reply that never comes. */
+    if (!vmiR3IsIntercepted(pVCpu, uKind, pVCpu->hm.s.Vmi.uHitReg))
+        return VINF_EM_RESCHEDULE;
+#endif
 
     VMIEVENT Event;
     RT_ZERO(Event);
