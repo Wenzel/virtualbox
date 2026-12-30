@@ -28,10 +28,10 @@
 /** @page pg_vmi    VMI - VBoxVMI Server
  *
  * Serves the VBoxVMI protocol to one introspection client at a time over a
- * per-VM Unix domain socket (SOCK_SEQPACKET).  It is off unless the VM config
- * has VMI/Enabled (extradata VBoxInternal/VMI/Enabled), and is started at VM
- * creation like the TCP debugger console.  One thread, owned by this module,
- * accepts connections and serves the connected client.
+ * per-VM endpoint, a Unix domain socket (VMIR3Transport-linux.cpp).  It is off
+ * unless the VM config has VMI/Enabled (extradata VBoxInternal/VMI/Enabled),
+ * and is started at VM creation like the TCP debugger console.  One thread,
+ * owned by this module, accepts connections and serves the connected client.
  *
  * See doc/technical/VBoxVMI-protocol.md and doc/technical/VBoxVMI-design.md.
  */
@@ -55,6 +55,7 @@
 #include "DBGFInternal.h"
 #include "HMInternal.h"
 #include "VMInternal.h"
+#include "VMIInternal.h"
 #include <VBox/vmm/vm.h>
 #include <VBox/vmm/trpm.h>
 #include <VBox/vmm/uvm.h>
@@ -63,36 +64,19 @@
 #include <VBox/sup.h>
 #include <iprt/asm.h>
 #include <iprt/assert.h>
-#include <iprt/dir.h>
 #include <iprt/mem.h>
-#include <iprt/path.h>
 #include <iprt/semaphore.h>
 #include <iprt/string.h>
 #include <iprt/thread.h>
 #include <iprt/time.h>
 
 
-#include <errno.h>
-#include <poll.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/time.h>
-#include <sys/uio.h>
-#include <sys/un.h>
-
-
-
-
 /*********************************************************************************************************************************
 *   Defined Constants And Macros                                                                                                 *
 *********************************************************************************************************************************/
-/** A client that doesn't read its replies for this long is dropped. */
-#define VMI_SEND_TIMEOUT_MS         5000
 /** How long VMIR3Terminate waits for the server thread (longer than a send). */
 #define VMI_TERM_TIMEOUT_MS         15000
-/** How long the server stops accepting after running out of file descriptors. */
+/** How long the server stops accepting after running out of resources. */
 #define VMI_ACCEPT_BACKOFF_MS       1000
 /** A client's pause that holds the EMTs this long becomes a VirtualBox suspend. */
 #define VMI_HOLD_SUSPEND_MS         100
@@ -137,16 +121,11 @@ typedef struct VMIR3
     PUVM            pUVM;
     /** The server thread. */
     RTTHREAD        hThread;
-    /** The listening socket. */
-    int             fdListen;
-    /** Set once we bound the socket: only then is the file at pszPath ours. */
-    bool            fBound;
-    /** Device and inode of our socket file, so teardown never removes someone else's. */
-    dev_t           devSock;
-    ino_t           inoSock;
-    /** The connected client, -1 if none.  Changed by the server thread only,
+    /** The transport instance. */
+    PVMIR3TRANSPORT pTransport;
+    /** The connected client, NIL_VMIR3CONN if none.  Changed by the server thread only,
      *  under hMtxClient so that VMIR3Terminate can shut it down. */
-    int             fdClient;
+    VMIR3CONN       hClient;
     RTSEMFASTMUTEX  hMtxClient;
     /** Protects the pending events and their occurrence ordering. */
     RTSEMFASTMUTEX  hMtxEvents;
@@ -164,10 +143,8 @@ typedef struct VMIR3
     PVMIR3CPU       paCpus;
     /** Allocation state of the startup-reserved Hidden pages. */
     uint8_t        *pbHiddenAllocated;
-    /** Distinguishes an event wakeup from termination on the same pipe. */
+    /** Distinguishes an event wakeup from termination. */
     bool volatile   fTerminating;
-    /** Pipe for waking the server on an event or termination: [0] read, [1] write. */
-    int             afdWakeup[2];
     /** Set when the client completed the handshake. */
     bool volatile   fHandshaked;
     /** Set when a VMI_MSG_PAUSE of the connected client suspended the VM (not
@@ -194,12 +171,10 @@ typedef struct VMIR3
     uint64_t        msHoldStart;
     /** Set while vmiR3AtState is registered. */
     bool            fAtStateRegistered;
-    /** RTTimeMilliTS until which accepting is suspended (out of descriptors). */
+    /** RTTimeMilliTS until which accepting is suspended (out of resources). */
     uint64_t        msAcceptResume;
-    /** The socket path (heap). */
+    /** The endpoint, VMI/SocketPath (heap). */
     char           *pszPath;
-    /** Message buffer, sized so that larger messages are detected (MSG_TRUNC). */
-    uint8_t         abMsg[VMI_MSG_SIZE_MAX];
     /** Reply body buffer. */
     uint8_t         abReply[VMI_MSG_SIZE_MAX - sizeof(VMIMSGHDR)];
 } VMIR3;
@@ -208,10 +183,10 @@ typedef VMIR3 *PVMIR3;
 
 
 /**
- * Sends a message to a socket.
+ * Sends a message to a client.
  *
  * @returns VBox status code, VERR_TIMEOUT if the peer doesn't read.
- * @param   fd          The socket.
+ * @param   hConn       The connection.
  * @param   idReq       The request ID (zero if not a reply).
  * @param   uType       The message type.
  * @param   fFlags      The message flags.
@@ -219,7 +194,8 @@ typedef VMIR3 *PVMIR3;
  * @param   pvBody      The body.
  * @param   cbBody      The size of the body.
  */
-static int vmiR3Send(int fd, uint32_t idReq, uint16_t uType, uint16_t fFlags, int32_t rcMsg, void const *pvBody, size_t cbBody)
+static int vmiR3Send(VMIR3CONN hConn, uint32_t idReq, uint16_t uType, uint16_t fFlags, int32_t rcMsg,
+                     void const *pvBody, size_t cbBody)
 {
     AssertReturn(cbBody <= VMI_MSG_SIZE_MAX - sizeof(VMIMSGHDR), VERR_BUFFER_OVERFLOW);
     VMIMSGHDR Hdr;
@@ -228,32 +204,7 @@ static int vmiR3Send(int fd, uint32_t idReq, uint16_t uType, uint16_t fFlags, in
     Hdr.uType  = uType;
     Hdr.fFlags = fFlags;
     Hdr.rc     = rcMsg;
-
-    /* Header and body as one record, without copying them together. */
-    struct iovec aIov[2];
-    aIov[0].iov_base = &Hdr;
-    aIov[0].iov_len  = sizeof(Hdr);
-    aIov[1].iov_base = (void *)pvBody;
-    aIov[1].iov_len  = cbBody;
-    struct msghdr Msg;
-    RT_ZERO(Msg);
-    Msg.msg_iov    = aIov;
-    Msg.msg_iovlen = RT_ELEMENTS(aIov);
-
-    ssize_t cbSent;
-    do
-        cbSent = sendmsg(fd, &Msg, MSG_NOSIGNAL);
-    while (cbSent < 0 && errno == EINTR);
-    if (cbSent == (ssize_t)Hdr.cbMsg)
-        return VINF_SUCCESS;
-    if (cbSent >= 0)
-        return VERR_NET_PROTOCOL_ERROR;
-    if (errno == EAGAIN) /* SO_SNDTIMEO expired (EWOULDBLOCK is the same on Linux) */
-    {
-        LogRel(("VMI: The client doesn't read its replies\n"));
-        return VERR_TIMEOUT;
-    }
-    return RTErrConvertFromErrno(errno);
+    return vmiR3TransportSend(hConn, &Hdr, pvBody, cbBody);
 }
 
 
@@ -267,7 +218,7 @@ static int vmiR3SendHello(PVMIR3 pThis, uint32_t idReq, uint16_t fFlags, int32_t
     Hello.u32Version      = VMI_VERSION;
     Hello.cVmiHiddenPages = pThis->pUVM && pThis->pUVM->pVM ? pThis->pUVM->pVM->pgm.s.cVmiHiddenPages : 0;
     Hello.u32Reserved     = 0;
-    return vmiR3Send(pThis->fdClient, idReq, VMI_MSG_HELLO, fFlags, rcMsg, &Hello, sizeof(Hello));
+    return vmiR3Send(pThis->hClient, idReq, VMI_MSG_HELLO, fFlags, rcMsg, &Hello, sizeof(Hello));
 }
 
 
@@ -923,8 +874,8 @@ static void vmiR3Disconnect(PVMIR3 pThis)
     vmiR3CleanupSession(pThis);
     LogRel(("VMI: Client disconnected\n"));
     RTSemFastMutexRequest(pThis->hMtxClient);
-    close(pThis->fdClient);
-    pThis->fdClient = -1;
+    vmiR3TransportClose(pThis->hClient);
+    pThis->hClient = NIL_VMIR3CONN;
     RTSemFastMutexRelease(pThis->hMtxClient);
     ASMAtomicWriteBool(&pThis->fHandshaked, false);
 }
@@ -936,43 +887,20 @@ static void vmiR3Disconnect(PVMIR3 pThis)
  */
 static void vmiR3Accept(PVMIR3 pThis)
 {
-    int fd;
-    do
-        fd = accept4(pThis->fdListen, NULL, NULL, SOCK_CLOEXEC);
-    while (fd < 0 && errno == EINTR);
-    if (fd < 0)
+    VMIR3CONN hConn      = NIL_VMIR3CONN;
+    uint32_t  idProcess  = 0;
+    int       rcGreeting = VINF_SUCCESS;
+    int rc = vmiR3TransportAccept(pThis->pTransport, &hConn, &idProcess, &rcGreeting);
+    if (RT_FAILURE(rc))
     {
-        int const iErr = errno;
-        /* The connection stays pending, so poll would report it again at once: back off. */
-        if (iErr == EMFILE || iErr == ENFILE || iErr == ENOBUFS || iErr == ENOMEM)
+        /* The connection stays pending, so the wait would report it again at once: back off. */
+        if (rc == VERR_OUT_OF_RESOURCES)
             pThis->msAcceptResume = RTTimeMilliTS() + VMI_ACCEPT_BACKOFF_MS;
-        LogRelMax(32, ("VMI: accept failed: errno=%d\n", iErr));
         return;
     }
-
-    /* Bound every send, so a client that doesn't read cannot block the server. */
-    struct timeval Tv;
-    Tv.tv_sec  = VMI_SEND_TIMEOUT_MS / 1000;
-    Tv.tv_usec = (VMI_SEND_TIMEOUT_MS % 1000) * 1000;
-    int rcGreeting = VINF_SUCCESS;
-    struct ucred Cred;
-    RT_ZERO(Cred);
-    socklen_t    cbCred = sizeof(Cred);
-    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &Tv, sizeof(Tv)) != 0)
+    if (RT_SUCCESS(rcGreeting) && pThis->hClient != NIL_VMIR3CONN)
     {
-        close(fd);
-        return;
-    }
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &Cred, &cbCred) != 0)
-        rcGreeting = RTErrConvertFromErrno(errno);
-    else if (Cred.uid != geteuid())
-    {
-        LogRelMax(32, ("VMI: Refused client pid %d: uid %u is not ours\n", Cred.pid, Cred.uid));
-        rcGreeting = VERR_ACCESS_DENIED;
-    }
-    else if (pThis->fdClient >= 0)
-    {
-        LogRelMax(32, ("VMI: Refused client pid %d: another client is connected\n", Cred.pid));
+        LogRelMax(32, ("VMI: Refused client pid %u: another client is connected\n", idProcess));
         rcGreeting = VERR_RESOURCE_BUSY;
     }
 
@@ -981,17 +909,17 @@ static void vmiR3Accept(PVMIR3 pThis)
     Hello.u32Version      = VMI_VERSION;
     Hello.cVmiHiddenPages = pThis->pUVM && pThis->pUVM->pVM ? pThis->pUVM->pVM->pgm.s.cVmiHiddenPages : 0;
     Hello.u32Reserved     = 0;
-    int rc = vmiR3Send(fd, 0 /*idReq*/, VMI_MSG_HELLO, 0 /*fFlags*/, rcGreeting, &Hello, sizeof(Hello));
+    rc = vmiR3Send(hConn, 0 /*idReq*/, VMI_MSG_HELLO, 0 /*fFlags*/, rcGreeting, &Hello, sizeof(Hello));
     if (RT_SUCCESS(rc) && RT_SUCCESS(rcGreeting))
     {
-        LogRel(("VMI: Client pid %d connected\n", Cred.pid));
+        LogRel(("VMI: Client pid %u connected\n", idProcess));
         RTSemFastMutexRequest(pThis->hMtxClient);
-        pThis->fdClient = fd;
+        pThis->hClient = hConn;
         RTSemFastMutexRelease(pThis->hMtxClient);
         ASMAtomicWriteBool(&pThis->fHandshaked, false);
     }
     else
-        close(fd);
+        vmiR3TransportClose(hConn);
 }
 
 
@@ -1061,7 +989,7 @@ static bool vmiR3HandlePhysRead(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbBo
     if (RT_SUCCESS(rc) && cPages * sizeof(int32_t) + cbData > sizeof(pThis->abReply))
         rc = VERR_BUFFER_OVERFLOW;
     if (RT_FAILURE(rc))
-        return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
+        return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
 
     PRTGCPHYS        paGCPhys  = (PRTGCPHYS)RTMemTmpAlloc(cPages * sizeof(*paGCPhys));
     uint16_t         *pacbPages = (uint16_t *)RTMemTmpAlloc(cPages * sizeof(*pacbPages));
@@ -1137,8 +1065,8 @@ static bool vmiR3HandlePhysRead(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbBo
     RTMemTmpFree(pacbPages);
     RTMemTmpFree(paGCPhys);
     if (RT_FAILURE(rc))
-        return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
-    return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, VINF_SUCCESS,
+        return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
+    return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, VINF_SUCCESS,
                                 pThis->abReply, (size_t)(pbData - pThis->abReply)));
 }
 
@@ -1187,7 +1115,7 @@ static bool vmiR3HandlePhysWrite(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbB
             rc = VERR_BUFFER_OVERFLOW;
     }
     if (RT_FAILURE(rc))
-        return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
+        return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
 
     PVM pVM = pThis->pUVM->pVM;
     uint8_t const *pbData = pbBody + sizeof(cRanges) + cRanges * sizeof(VMIPHYSRANGE);
@@ -1240,7 +1168,7 @@ static bool vmiR3HandlePhysWrite(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbB
             cbLeft -= cb;
         }
     }
-    return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, VINF_SUCCESS,
+    return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, VINF_SUCCESS,
                                 pThis->abReply, (size_t)(pbStat - pThis->abReply)));
 }
 
@@ -1287,7 +1215,7 @@ static bool vmiR3HandleRamRanges(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbB
         cbReply = cReplyRanges * sizeof(VMIRAMRANGE);
     }
     RTMemTmpFree(pList);
-    return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, pThis->abReply, cbReply));
+    return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, pThis->abReply, cbReply));
 }
 
 
@@ -1408,7 +1336,7 @@ static bool vmiR3HandlePauseResume(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t c
     }
     if (RT_SUCCESS(rc) && !fPause)
         pThis->fPausedByClient = false;
-    return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
+    return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
 }
 
 
@@ -1420,10 +1348,10 @@ static bool vmiR3HandlePauseResume(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t c
 static bool vmiR3HandleVCpuCount(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbBody)
 {
     if (cbBody)
-        return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, VERR_INVALID_PARAMETER,
+        return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, VERR_INVALID_PARAMETER,
                                     NULL, 0));
     uint32_t const cCpus = pThis->pUVM->cCpus;
-    return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, VINF_SUCCESS,
+    return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, VINF_SUCCESS,
                                 &cCpus, sizeof(cCpus)));
 }
 
@@ -1802,7 +1730,7 @@ static bool vmiR3HandleRegs(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbBody)
     }
     if (RT_SUCCESS(rc))
         rc = VINF_SUCCESS;
-    return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc,
+    return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc,
                                 &Regs, RT_SUCCESS(rc) && !fWrite ? sizeof(Regs) : 0));
 }
 
@@ -2064,22 +1992,6 @@ static DECLCALLBACK(int) vmiR3ReplyOnEmt(PVM pVM, PVMIR3 pThis, VMIEVENTREPLY co
 
 
 /**
- * Wakes the server thread up, for an event or termination.
- */
-static void vmiR3Wakeup(PVMIR3 pThis)
-{
-    char ch = 0;
-    ssize_t cbWritten;
-    do
-        cbWritten = write(pThis->afdWakeup[1], &ch, 1);
-    while (cbWritten < 0 && errno == EINTR);
-    /* EAGAIN: the pipe is full, so a wakeup is pending already. */
-    if (cbWritten < 0 && errno != EAGAIN)
-        LogRel(("VMI: Cannot wake the server thread up: errno=%d\n", errno));
-}
-
-
-/**
  * Ends the client's session at a VM reset.
  *
  * Called by every EMT in the reset rendezvous, which runs them one after the
@@ -2113,7 +2025,7 @@ VMMR3_INT_DECL(void) VMIR3Reset(PVM pVM, PVMCPU pVCpu)
     pThis->iEventRead = pThis->iEventWrite;
     pThis->fReset     = true;
     RTSemFastMutexRelease(pThis->hMtxEvents);
-    vmiR3Wakeup(pThis);
+    vmiR3TransportWakeup(pThis->pTransport);
     LogRel(("VMI: VM reset, ending the client's session\n"));
 }
 
@@ -2125,7 +2037,7 @@ VMMR3_INT_DECL(void) VMIR3Reset(PVM pVM, PVMCPU pVCpu)
 VMMR3_INT_DECL(bool) VMIR3IsClientConnected(PUVM pUVM)
 {
     PVMIR3 const pThis = (PVMIR3)pUVM->vm.s.pvVMI;
-    return pThis && pThis->fdClient >= 0;
+    return pThis && pThis->hClient != NIL_VMIR3CONN;
 }
 
 
@@ -2253,7 +2165,7 @@ VMMR3_INT_DECL(VBOXSTRICTRC) VMIR3DebugEvent(PVM pVM, PVMCPU pVCpu, uint32_t uKi
     pThis->iEventWrite = (pThis->iEventWrite + 1) % pVM->cCpus;
     pThis->cEvents++;
     RTSemFastMutexRelease(pThis->hMtxEvents);
-    vmiR3Wakeup(pThis);
+    vmiR3TransportWakeup(pThis->pTransport);
 
     /* Suspended meanwhile, live save or snapshot included: wait for the resume, the write
        must not execute while the VM is paused.  Returning VINF_EM_SUSPEND to the debug loop
@@ -2386,7 +2298,7 @@ static bool vmiR3HandleIntercept(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cbB
             rc = VERR_NOT_SUPPORTED;
 #endif
     }
-    return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
+    return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
 }
 
 
@@ -2676,7 +2588,7 @@ static bool vmiR3HandleMemoryView(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
     }
     if (RT_SUCCESS(rc))
         rc = VINF_SUCCESS;
-    return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc,
+    return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc,
                                 &idReply, RT_SUCCESS(rc) && pHdr->uType == VMI_MSG_MEMORY_VIEW_CREATE
                                           ? sizeof(idReply) : 0));
 }
@@ -2720,7 +2632,7 @@ static bool vmiR3HandleHiddenPage(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
     }
     if (RT_SUCCESS(rc))
         rc = VINF_SUCCESS;
-    return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, &idPage,
+    return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, &idPage,
                                 RT_SUCCESS(rc) && pHdr->uType == VMI_MSG_HIDDEN_PAGE_ALLOC ? sizeof(idPage) : 0));
 }
 
@@ -2776,7 +2688,7 @@ static bool vmiR3HandlePageAccess(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
     }
     if (RT_SUCCESS(rc))
         rc = VINF_SUCCESS;
-    return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc,
+    return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc,
                                 &fAllowed, RT_SUCCESS(rc) && !fSet ? sizeof(fAllowed) : 0));
 }
 
@@ -2818,7 +2730,7 @@ static bool vmiR3HandleInjectPageFault(PVMIR3 pThis, VMIMSGHDR const *pHdr, size
     }
     if (RT_SUCCESS(rc))
         rc = VINF_SUCCESS;
-    return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
+    return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
 }
 
 /** Validates the reply before handing it to its parked EMT. */
@@ -2859,7 +2771,7 @@ static bool vmiR3HandleEventReply(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
     }
     if (RT_SUCCESS(rc))
         rc = VINF_SUCCESS;
-    return RT_SUCCESS(vmiR3Send(pThis->fdClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
+    return RT_SUCCESS(vmiR3Send(pThis->hClient, pHdr->idReq, pHdr->uType, VMI_MSG_F_REPLY, rc, NULL, 0));
 }
 
 
@@ -2870,23 +2782,20 @@ static bool vmiR3HandleEventReply(PVMIR3 pThis, VMIMSGHDR const *pHdr, size_t cb
  */
 static bool vmiR3HandleMsg(PVMIR3 pThis)
 {
-    /* MSG_TRUNC makes recv return the real size of an oversized message. */
-    ssize_t cbMsg;
-    do
-        cbMsg = recv(pThis->fdClient, pThis->abMsg, sizeof(pThis->abMsg), MSG_TRUNC);
-    while (cbMsg < 0 && errno == EINTR);
-    if (cbMsg <= 0)
+    uint8_t const *pbMsg = NULL;
+    size_t const   cbMsg = vmiR3TransportRecv(pThis->pTransport, pThis->hClient, &pbMsg);
+    if (!cbMsg)
         return false; /* EOF or error */
 
     VMIMSGHDR Hdr;
-    if (   (size_t)cbMsg > sizeof(pThis->abMsg)
-        || (size_t)cbMsg < sizeof(Hdr))
+    if (   cbMsg > VMI_MSG_SIZE_MAX
+        || cbMsg < sizeof(Hdr))
     {
-        LogRel(("VMI: Protocol error: message size %zd\n", cbMsg));
+        LogRel(("VMI: Protocol error: message size %zu\n", cbMsg));
         return false;
     }
-    memcpy(&Hdr, pThis->abMsg, sizeof(Hdr));
-    if (   Hdr.cbMsg  != (size_t)cbMsg
+    memcpy(&Hdr, pbMsg, sizeof(Hdr));
+    if (   Hdr.cbMsg  != cbMsg
         || Hdr.fFlags != 0
         || Hdr.rc     != 0)
     {
@@ -2895,59 +2804,59 @@ static bool vmiR3HandleMsg(PVMIR3 pThis)
         return false;
     }
 
-    size_t const cbBody = (size_t)cbMsg - sizeof(Hdr);
+    size_t const cbBody = cbMsg - sizeof(Hdr);
     if (Hdr.uType == VMI_MSG_HELLO)
-        return vmiR3HandleHello(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+        return vmiR3HandleHello(pThis, (VMIMSGHDR const *)pbMsg, cbBody);
     if (!pThis->fHandshaked)
     {
-        vmiR3Send(pThis->fdClient, Hdr.idReq, Hdr.uType, VMI_MSG_F_REPLY, VERR_WRONG_ORDER, NULL, 0);
+        vmiR3Send(pThis->hClient, Hdr.idReq, Hdr.uType, VMI_MSG_F_REPLY, VERR_WRONG_ORDER, NULL, 0);
         return false;
     }
     switch (Hdr.uType)
     {
         case VMI_MSG_INTERCEPT_SET:
         case VMI_MSG_INTERCEPT_CLEAR:
-            return vmiR3HandleIntercept(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+            return vmiR3HandleIntercept(pThis, (VMIMSGHDR const *)pbMsg, cbBody);
         case VMI_MSG_EVENT_REPLY:
-            return vmiR3HandleEventReply(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+            return vmiR3HandleEventReply(pThis, (VMIMSGHDR const *)pbMsg, cbBody);
         case VMI_MSG_PAGE_ACCESS_SET:
         case VMI_MSG_PAGE_ACCESS_GET:
-            return vmiR3HandlePageAccess(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+            return vmiR3HandlePageAccess(pThis, (VMIMSGHDR const *)pbMsg, cbBody);
         case VMI_MSG_PHYS_READ:
-            return vmiR3HandlePhysRead(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+            return vmiR3HandlePhysRead(pThis, (VMIMSGHDR const *)pbMsg, cbBody);
         case VMI_MSG_PHYS_WRITE:
-            return vmiR3HandlePhysWrite(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+            return vmiR3HandlePhysWrite(pThis, (VMIMSGHDR const *)pbMsg, cbBody);
         case VMI_MSG_RAM_RANGES:
-            return vmiR3HandleRamRanges(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+            return vmiR3HandleRamRanges(pThis, (VMIMSGHDR const *)pbMsg, cbBody);
         case VMI_MSG_PAUSE:
         case VMI_MSG_RESUME:
-            return vmiR3HandlePauseResume(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+            return vmiR3HandlePauseResume(pThis, (VMIMSGHDR const *)pbMsg, cbBody);
         case VMI_MSG_VCPU_COUNT:
-            return vmiR3HandleVCpuCount(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+            return vmiR3HandleVCpuCount(pThis, (VMIMSGHDR const *)pbMsg, cbBody);
         case VMI_MSG_HIDDEN_PAGE_ALLOC:
         case VMI_MSG_HIDDEN_PAGE_FREE:
-            return vmiR3HandleHiddenPage(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+            return vmiR3HandleHiddenPage(pThis, (VMIMSGHDR const *)pbMsg, cbBody);
         case VMI_MSG_INJECT_PAGE_FAULT:
-            return vmiR3HandleInjectPageFault(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+            return vmiR3HandleInjectPageFault(pThis, (VMIMSGHDR const *)pbMsg, cbBody);
 #ifdef VBOX_VMM_TARGET_X86
         case VMI_MSG_MEMORY_VIEWS:
         case VMI_MSG_MEMORY_VIEW_CREATE:
         case VMI_MSG_MEMORY_VIEW_DESTROY:
         case VMI_MSG_MEMORY_VIEW_SWITCH:
         case VMI_MSG_MEMORY_VIEW_REMAP:
-            return vmiR3HandleMemoryView(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+            return vmiR3HandleMemoryView(pThis, (VMIMSGHDR const *)pbMsg, cbBody);
         case VMI_MSG_REGS_READ:
         case VMI_MSG_REGS_WRITE:
-            return vmiR3HandleRegs(pThis, (VMIMSGHDR const *)pThis->abMsg, cbBody);
+            return vmiR3HandleRegs(pThis, (VMIMSGHDR const *)pbMsg, cbBody);
 #endif
         default:
             break;
     }
-    return RT_SUCCESS(vmiR3Send(pThis->fdClient, Hdr.idReq, Hdr.uType, VMI_MSG_F_REPLY, VERR_NOT_SUPPORTED, NULL, 0));
+    return RT_SUCCESS(vmiR3Send(pThis->hClient, Hdr.idReq, Hdr.uType, VMI_MSG_F_REPLY, VERR_NOT_SUPPORTED, NULL, 0));
 }
 
 
-/** Only the server thread writes the socket, in event occurrence order.
+/** Only the server thread sends to the client, in event occurrence order.
  *  @returns false if the client must be disconnected: a send failed or the VM was reset. */
 static bool vmiR3SendEvents(PVMIR3 pThis)
 {
@@ -2958,7 +2867,7 @@ static bool vmiR3SendEvents(PVMIR3 pThis)
         if (pThis->fReset)
         {
             RTSemFastMutexRelease(pThis->hMtxEvents);
-            vmiR3Send(pThis->fdClient, 0, VMI_MSG_VM_RESET, 0, VINF_SUCCESS, NULL, 0);
+            vmiR3Send(pThis->hClient, 0, VMI_MSG_VM_RESET, 0, VINF_SUCCESS, NULL, 0);
             return false;
         }
         if (!pThis->cEvents)
@@ -2970,7 +2879,7 @@ static bool vmiR3SendEvents(PVMIR3 pThis)
         pThis->iEventRead = (pThis->iEventRead + 1) % pThis->pUVM->cCpus;
         pThis->cEvents--;
         RTSemFastMutexRelease(pThis->hMtxEvents);
-        if (RT_FAILURE(vmiR3Send(pThis->fdClient, 0, VMI_MSG_EVENT, 0, VINF_SUCCESS, &Event, sizeof(Event))))
+        if (RT_FAILURE(vmiR3Send(pThis->hClient, 0, VMI_MSG_EVENT, 0, VINF_SUCCESS, &Event, sizeof(Event))))
             return false;
     }
 }
@@ -3010,168 +2919,27 @@ static DECLCALLBACK(int) vmiR3Thread(RTTHREAD hThreadSelf, void *pvUser)
                 cMsTimeout = cMsHold;
         }
 
-        struct pollfd aFds[3];
-        aFds[0].fd = pThis->afdWakeup[0];
-        aFds[1].fd = fAccept ? pThis->fdListen : -1; /* poll ignores negative descriptors */
-        aFds[2].fd = pThis->fdClient;
-        for (unsigned i = 0; i < RT_ELEMENTS(aFds); i++)
-        {
-            aFds[i].events  = POLLIN;
-            aFds[i].revents = 0;
-        }
-
-        int cReady = poll(aFds, RT_ELEMENTS(aFds), cMsTimeout);
-        if (cReady < 0)
-        {
-            if (errno == EINTR)
-                continue;
-            LogRel(("VMI: poll failed: errno=%d, server stopped\n", errno));
+        uint32_t fEvents = 0;
+        if (RT_FAILURE(vmiR3TransportWait(pThis->pTransport, pThis->hClient, fAccept, cMsTimeout, &fEvents)))
             break;
-        }
 
-        if (aFds[0].revents)
+        if (fEvents & VMIR3TRANSPORT_EVT_WAKEUP)
         {
-            char abWake[64];
-            while (read(pThis->afdWakeup[0], abWake, sizeof(abWake)) > 0)
-                { /* Drain the nonblocking pipe. */ }
             if (ASMAtomicReadBool(&pThis->fTerminating))
                 break;
-            if (pThis->fdClient >= 0 && !vmiR3SendEvents(pThis))
+            if (pThis->hClient != NIL_VMIR3CONN && !vmiR3SendEvents(pThis))
                 vmiR3Disconnect(pThis);
         }
-        if (   aFds[2].revents
-            && pThis->fdClient >= 0 /* not disconnected by a failed event send */
+        if (   (fEvents & VMIR3TRANSPORT_EVT_CLIENT)
+            && pThis->hClient != NIL_VMIR3CONN /* not disconnected by a failed event send */
             && !vmiR3HandleMsg(pThis))
             vmiR3Disconnect(pThis);
-        if (aFds[1].revents)
+        if (fEvents & VMIR3TRANSPORT_EVT_ACCEPT)
             vmiR3Accept(pThis);
     }
 
-    if (pThis->fdClient >= 0)
+    if (pThis->hClient != NIL_VMIR3CONN)
         vmiR3Disconnect(pThis);
-    return VINF_SUCCESS;
-}
-
-
-/**
- * Checks that the socket's directory is private to us: owned by our euid, and
- * not writable by others unless sticky.  Otherwise another user could replace
- * the socket file under the client's feet.
- */
-static int vmiR3CheckDir(PUVM pUVM, const char *pszDir)
-{
-    struct stat St;
-    if (stat(pszDir, &St) != 0)
-        return VMR3SetError(pUVM, RTErrConvertFromErrno(errno), RT_SRC_POS,
-                            "VMI: Cannot stat the socket directory \"%s\" (errno=%d)", pszDir, errno);
-    if (!S_ISDIR(St.st_mode))
-        return VMR3SetError(pUVM, VERR_NOT_A_DIRECTORY, RT_SRC_POS, "VMI: \"%s\" is not a directory", pszDir);
-    if (St.st_uid != geteuid())
-        return VMR3SetError(pUVM, VERR_ACCESS_DENIED, RT_SRC_POS,
-                            "VMI: The socket directory \"%s\" is owned by uid %u, not by the user running the VM",
-                            pszDir, St.st_uid);
-    if ((St.st_mode & (S_IWGRP | S_IWOTH)) && !(St.st_mode & S_ISVTX))
-        return VMR3SetError(pUVM, VERR_ACCESS_DENIED, RT_SRC_POS,
-                            "VMI: The socket directory \"%s\" is writable by group or others (mode %o)",
-                            pszDir, St.st_mode & 07777);
-    return VINF_SUCCESS;
-}
-
-
-/**
- * Handles a socket file already at pThis->pszPath: removed if stale (nobody
- * listening, e.g. left by a crashed VM process), an error otherwise.
- */
-static int vmiR3RemoveStaleSocket(PVMIR3 pThis, struct sockaddr_un const *pAddr)
-{
-    PUVM pUVM = pThis->pUVM;
-    struct stat St;
-    if (lstat(pThis->pszPath, &St) != 0)
-        return VINF_SUCCESS;
-    if (!S_ISSOCK(St.st_mode))
-        return VMR3SetError(pUVM, VERR_ALREADY_EXISTS, RT_SRC_POS, "VMI: \"%s\" exists and is not a socket", pThis->pszPath);
-
-    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (fd < 0)
-        return VMR3SetError(pUVM, RTErrConvertFromErrno(errno), RT_SRC_POS, "VMI: socket failed (errno=%d)", errno);
-    int rcConnect;
-    do
-        rcConnect = connect(fd, (struct sockaddr const *)pAddr, sizeof(*pAddr));
-    while (rcConnect != 0 && errno == EINTR);
-    int const iErr = errno;
-    close(fd);
-    if (rcConnect == 0)
-        return VMR3SetError(pUVM, VERR_RESOURCE_IN_USE, RT_SRC_POS,
-                            "VMI: The socket \"%s\" is in use by another process (another VM with the same VMI/SocketPath?)",
-                            pThis->pszPath);
-    if (iErr != ECONNREFUSED)
-        return VMR3SetError(pUVM, RTErrConvertFromErrno(iErr), RT_SRC_POS,
-                            "VMI: Cannot tell whether the socket \"%s\" is in use (errno=%d)", pThis->pszPath, iErr);
-    LogRel(("VMI: Removing the stale socket %s\n", pThis->pszPath));
-    if (unlink(pThis->pszPath) != 0 && errno != ENOENT)
-        return VMR3SetError(pUVM, RTErrConvertFromErrno(errno), RT_SRC_POS,
-                            "VMI: Failed to remove the stale socket \"%s\" (errno=%d)", pThis->pszPath, errno);
-    return VINF_SUCCESS;
-}
-
-
-/**
- * Creates the listening socket at pThis->pszPath, mode 0600.
- *
- * @returns VBox status code, with the VM error set on failure.
- */
-static int vmiR3Listen(PVMIR3 pThis)
-{
-    PUVM pUVM = pThis->pUVM;
-    struct sockaddr_un Addr;
-    RT_ZERO(Addr);
-    Addr.sun_family = AF_UNIX;
-    int rc = RTStrCopy(Addr.sun_path, sizeof(Addr.sun_path), pThis->pszPath);
-    if (RT_FAILURE(rc))
-        return VMR3SetError(pUVM, VERR_FILENAME_TOO_LONG, RT_SRC_POS,
-                            "VMI: The socket path \"%s\" is longer than %zu bytes", pThis->pszPath, sizeof(Addr.sun_path) - 1);
-    if (!RTPathStartsWithRoot(pThis->pszPath))
-        return VMR3SetError(pUVM, VERR_PATH_IS_RELATIVE, RT_SRC_POS, "VMI: The socket path \"%s\" is not absolute",
-                            pThis->pszPath);
-
-    /* The default path's directory (<VBox user home>/vmi) may not exist yet. */
-    char szDir[RTPATH_MAX];
-    RTStrCopy(szDir, sizeof(szDir), pThis->pszPath);
-    RTPathStripFilename(szDir);
-    rc = RTDirCreateFullPath(szDir, 0700);
-    if (RT_FAILURE(rc))
-        return VMR3SetError(pUVM, rc, RT_SRC_POS, "VMI: Failed to create the directory \"%s\"", szDir);
-    rc = vmiR3CheckDir(pUVM, szDir);
-    if (RT_SUCCESS(rc))
-        rc = vmiR3RemoveStaleSocket(pThis, &Addr);
-    if (RT_FAILURE(rc))
-        return rc;
-
-    pThis->fdListen = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (pThis->fdListen < 0)
-        return VMR3SetError(pUVM, RTErrConvertFromErrno(errno), RT_SRC_POS, "VMI: socket failed (errno=%d)", errno);
-    /* Linux creates the socket file with the socket inode's mode (minus the umask),
-       so the file is 0600 (or stricter) from the start, no chmod by path. */
-    if (fchmod(pThis->fdListen, 0600) != 0)
-        return VMR3SetError(pUVM, RTErrConvertFromErrno(errno), RT_SRC_POS, "VMI: fchmod failed (errno=%d)", errno);
-    if (bind(pThis->fdListen, (struct sockaddr *)&Addr, sizeof(Addr)) != 0)
-        return VMR3SetError(pUVM, RTErrConvertFromErrno(errno), RT_SRC_POS,
-                            "VMI: Failed to bind \"%s\" (errno=%d)", pThis->pszPath, errno);
-    pThis->fBound = true;
-
-    struct stat St;
-    if (lstat(pThis->pszPath, &St) != 0)
-        return VMR3SetError(pUVM, RTErrConvertFromErrno(errno), RT_SRC_POS,
-                            "VMI: Cannot stat \"%s\" after bind (errno=%d)", pThis->pszPath, errno);
-    pThis->devSock = St.st_dev;
-    pThis->inoSock = St.st_ino;
-    if (St.st_mode & 077)
-        return VMR3SetError(pUVM, VERR_ACCESS_DENIED, RT_SRC_POS,
-                            "VMI: The socket \"%s\" was created with mode %o instead of 0600", pThis->pszPath, St.st_mode & 0777);
-
-    if (listen(pThis->fdListen, 1) != 0)
-        return VMR3SetError(pUVM, RTErrConvertFromErrno(errno), RT_SRC_POS,
-                            "VMI: Failed to listen on \"%s\" (errno=%d)", pThis->pszPath, errno);
     return VINF_SUCCESS;
 }
 
@@ -3203,13 +2971,10 @@ VMMR3_INT_DECL(int) VMIR3Create(PUVM pUVM, void **ppvVmi)
         return VERR_NO_MEMORY;
     pThis->pUVM         = pUVM;
     pThis->hThread      = NIL_RTTHREAD;
-    pThis->fdListen     = -1;
-    pThis->fdClient     = -1;
+    pThis->hClient      = NIL_VMIR3CONN;
     pThis->hMtxClient   = NIL_RTSEMFASTMUTEX;
     pThis->hMtxEvents   = NIL_RTSEMFASTMUTEX;
     pThis->hEvtHeld     = NIL_RTSEMEVENT;
-    pThis->afdWakeup[0] = -1;
-    pThis->afdWakeup[1] = -1;
 
     /* Main sets the default, <VBox user home>/vmi/<VM UUID>.sock. */
     rc = CFGMR3QueryStringAlloc(pCfg, "SocketPath", &pThis->pszPath);
@@ -3231,9 +2996,7 @@ VMMR3_INT_DECL(int) VMIR3Create(PUVM pUVM, void **ppvVmi)
             rc = VERR_NO_MEMORY;
     }
     if (RT_SUCCESS(rc))
-        rc = vmiR3Listen(pThis);
-    if (RT_SUCCESS(rc) && pipe2(pThis->afdWakeup, O_CLOEXEC | O_NONBLOCK) != 0)
-        rc = VM_SET_ERROR_U(pUVM, RTErrConvertFromErrno(errno), "VMI: pipe2 failed");
+        rc = vmiR3TransportCreate(pUVM, pThis->pszPath, &pThis->pTransport);
     if (RT_SUCCESS(rc))
     {
         rc = VMR3AtStateRegister(pUVM, vmiR3AtState, pThis);
@@ -3261,7 +3024,7 @@ VMMR3_INT_DECL(int) VMIR3Create(PUVM pUVM, void **ppvVmi)
 
 
 /**
- * Stops the VBoxVMI server, disconnecting the client and removing the socket.
+ * Stops the VBoxVMI server, disconnecting the client and removing the endpoint.
  *
  * Called by VMR3Destroy before the EMTs stop serving requests, so the server
  * thread can still finish a request it routed to an EMT.  Never waits for the
@@ -3280,12 +3043,12 @@ VMMR3_INT_DECL(void) VMIR3Terminate(PUVM pUVM, void *pvVmi)
     if (pThis->hThread != NIL_RTTHREAD)
     {
         ASMAtomicWriteBool(&pThis->fTerminating, true);
-        vmiR3Wakeup(pThis);
+        vmiR3TransportWakeup(pThis->pTransport);
 
         /* Unblock a send to or recv from the client. */
         RTSemFastMutexRequest(pThis->hMtxClient);
-        if (pThis->fdClient >= 0)
-            shutdown(pThis->fdClient, SHUT_RDWR);
+        if (pThis->hClient != NIL_VMIR3CONN)
+            vmiR3TransportShutdown(pThis->pTransport, pThis->hClient);
         RTSemFastMutexRelease(pThis->hMtxClient);
 
         int rc = RTThreadWait(pThis->hThread, VMI_TERM_TIMEOUT_MS, NULL);
@@ -3317,22 +3080,8 @@ VMMR3_INT_DECL(void) VMIR3Terminate(PUVM pUVM, void *pvVmi)
         pThis->fAtStateRegistered = false;
     }
 
-    if (pThis->fdListen >= 0)
-        close(pThis->fdListen);
-    if (pThis->fBound)
-    {
-        /* Only if the file is still the one we bound. */
-        struct stat St;
-        if (   lstat(pThis->pszPath, &St) == 0
-            && S_ISSOCK(St.st_mode)
-            && St.st_dev == pThis->devSock
-            && St.st_ino == pThis->inoSock)
-            unlink(pThis->pszPath);
-    }
-    if (pThis->afdWakeup[0] >= 0)
-        close(pThis->afdWakeup[0]);
-    if (pThis->afdWakeup[1] >= 0)
-        close(pThis->afdWakeup[1]);
+    if (pThis->pTransport)
+        vmiR3TransportDestroy(pThis->pTransport);
     RTSemFastMutexDestroy(pThis->hMtxClient);
     if (pThis->hMtxEvents != NIL_RTSEMFASTMUTEX)
         RTSemFastMutexDestroy(pThis->hMtxEvents);
