@@ -16,12 +16,20 @@ Headless open source edition, hardened build: no GUI, Guest Additions, manual or
 
 > Unofficial build, not made or supported by Oracle.
 
-Download the \`virtualbox-7.2_*.deb\` for your Ubuntu release, then:
+Download the file for your Ubuntu release, then install it:
 
+NOTES
+for f in virtualbox-7.2_*_ubuntu*_amd64.deb; do
+  ubuntu=${f##*_ubuntu}
+  cat <<NOTES
+**Ubuntu ${ubuntu%_amd64.deb}**
 \`\`\`
-sudo apt install ./virtualbox-7.2_*.deb
+sudo apt install ./$f
 \`\`\`
 
+NOTES
+done
+cat <<NOTES
 - The kernel modules are compiled during installation and need the headers of the running kernel
   (\`linux-headers-\$(uname -r)\`). If they were missing, install them and run \`sudo /sbin/vboxconfig\`.
 - With Secure Boot enabled, the modules must be signed with an enrolled key before they load.
