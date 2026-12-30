@@ -76,7 +76,7 @@ flowchart TD
 | **Base version** | VirtualBox development tree, 7.2.97 |
 | **Access** | One client per VM, running as the same user as the VM |
 | **Debugger** | Intercepts and the VirtualBox debugger exclude each other |
-| **Packages** | None yet. Ubuntu `.deb` packages are in preparation |
+| **Packages** | Headless `.deb` packages for Ubuntu 24.04 and 26.10, attached to the [releases](https://github.com/Wenzel/virtualbox/releases) |
 
 ## Quick start
 
