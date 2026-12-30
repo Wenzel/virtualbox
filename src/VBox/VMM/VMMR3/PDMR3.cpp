@@ -1619,6 +1619,28 @@ static void pdmR3NotifyAsyncWaitAndProcessRequests(PPDMNOTIFYASYNCSTATS pThis, P
 
 
 /**
+ * Ends the wait for asynchronous notifications.
+ *
+ * pdmR3NotifyAsyncWaitAndProcessRequests clears the request FFs but leaves the
+ * normal requests queued.  Set the FFs again so that they get processed, or
+ * whoever waits for one may do so forever.  This can't be done any earlier, as
+ * VMR3AsyncPdmNotificationWaitU doesn't wait while they are set.
+ *
+ * @param   pThis               The asynchronous notifification stats.
+ * @param   pVM                 The cross context VM structure.
+ */
+static void pdmR3NotifyAsyncEnd(PPDMNOTIFYASYNCSTATS pThis, PVM pVM)
+{
+    VM_ASSERT_EMT0(pVM);
+    if (pThis->cLoops > 1)
+    {
+        VM_FF_SET(pVM, VM_FF_REQUEST);
+        VMCPU_FF_SET(pVM->apCpusR3[0], VMCPU_FF_REQUEST);
+    }
+}
+
+
+/**
  * Worker for PDMR3Reset that deals with one driver.
  *
  * @param   pDrvIns             The driver instance.
@@ -1851,6 +1873,7 @@ VMMR3_INT_DECL(void) PDMR3Reset(PVM pVM)
         pdmR3NotifyAsyncLog(&Async);
         pdmR3NotifyAsyncWaitAndProcessRequests(&Async, pVM);
     }
+    pdmR3NotifyAsyncEnd(&Async, pVM);
 
     /*
      * Clear all pending interrupts and DMA operations.
@@ -2186,6 +2209,7 @@ VMMR3_INT_DECL(void) PDMR3Suspend(PVM pVM)
         pdmR3NotifyAsyncLog(&Async);
         pdmR3NotifyAsyncWaitAndProcessRequests(&Async, pVM);
     }
+    pdmR3NotifyAsyncEnd(&Async, pVM);
 
     /*
      * Suspend all threads.
@@ -2576,6 +2600,7 @@ VMMR3DECL(void) PDMR3PowerOff(PVM pVM)
         pdmR3NotifyAsyncLog(&Async);
         pdmR3NotifyAsyncWaitAndProcessRequests(&Async, pVM);
     }
+    pdmR3NotifyAsyncEnd(&Async, pVM);
 
     /*
      * Suspend all threads.
