@@ -41,12 +41,17 @@ of them:
   compares the user that opened the pipe with its own, which the client must
   allow: `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` in `CreateFile`'s
   flags. A client that does not is refused like one of another user.
-- The pipe's owner is that user as well. A client should check this before
-  talking: any process can create a pipe with this name while the VM is off.
+- The server sets the pipe's owner to the user of the VM process' token, also
+  when that process is elevated (the default owner would then be the
+  Administrators group). A client should check it before talking: any process
+  can create a pipe with this name while the VM is off.
 - `ERROR_FILE_NOT_FOUND`: no VM serves the pipe. `ERROR_PIPE_BUSY`: the server is
   just taking another connection, wait with `WaitNamedPipe` and retry.
-- `ERROR_BROKEN_PIPE` is the end of the connection. Messages sent before it,
-  such as an error greeting, can still be read.
+- `ERROR_BROKEN_PIPE` is the end of the connection. Every message the server
+  sent before it closed the connection, such as an error greeting or
+  `VMI_MSG_VM_RESET`, can still be read, however late: the server closes its
+  handle without `DisconnectNamedPipe`, which would discard them, and does not
+  wait for the client to read.
 
 ## Messages
 
