@@ -17,7 +17,7 @@ XS-Python-Version: >= 2.4
 Package: virtualbox-7.2
 Architecture: i386 amd64
 Pre-Depends: debconf (>= 1.1) | debconf-2.0
-Depends: debconf (>= 0.5) | debconf-2.0, psmisc, adduser, libvulkan1,
+Depends: debconf (>= 0.5) | debconf-2.0, psmisc, adduser, ${vulkan},
   kmod, gcc, make,
   linux-headers-generic | linux-headers-amd64 | linux-headers,
   ${shlibs:Depends},
@@ -29,8 +29,8 @@ Depends: debconf (>= 0.5) | debconf-2.0, psmisc, adduser, libvulkan1,
 #  ${python:Depends}
 Recommends: ${alsa}, ${pulse}, ${sdlttf}, kmod | kldutils | module-init-tools,
   linux-headers-generic | linux-headers-generic-pae | linux-headers-686-pae | linux-headers-amd64 | linux-headers-2.6-686 | linux-headers-2.6-amd64 | linux-headers,
-  linux-image, gcc, make | build-essential | dpkg-dev, binutils,
-  pdf-viewer, libgl1
+  ${kernel}, gcc, make | build-essential | dpkg-dev, binutils,
+  ${pdfviewer}, ${opengl}
 Provides: virtualbox
 Replaces: virtualbox
 Conflicts: virtualbox, virtualbox-dkms, virtualbox-ose, virtualbox-qt, virtualbox-guest-additions-iso
