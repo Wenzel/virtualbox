@@ -7,6 +7,16 @@ are in `include/VBox/vmm/vmi.h`; a Rust client is `vboxvmi`
 
 ## Transport
 
+The messages are the same on every host, only what carries them differs. On all
+of them:
+
+- A client must read its replies: a reply the server cannot send within 5 s
+  gets the client disconnected.
+- One client at a time. The server greets a refused connection with an error
+  status (see Handshake) and closes it.
+
+### Linux hosts
+
 - A Unix domain socket of type `SOCK_SEQPACKET`, one per VM. Each `send` is
   one message and each `recv` returns exactly one message, so there is no
   framing beyond the header below.
@@ -17,10 +27,26 @@ are in `include/VBox/vmm/vmi.h`; a Rust client is `vboxvmi`
   VM process' effective uid (`SO_PEERCRED`).
 - The socket's directory must be owned by that uid and not writable by group
   or others (unless sticky), and the path must be absolute.
-- A client must read its replies: a reply the server cannot send within 5 s
-  gets the client disconnected.
-- One client at a time. The server greets a refused connection with an error
-  status (see Handshake) and closes it.
+
+### Windows hosts
+
+- A duplex named pipe in message mode (`PIPE_TYPE_MESSAGE`), one per VM. Each
+  write is one message. A client opens it with `CreateFile` and must select
+  `PIPE_READMODE_MESSAGE` with `SetNamedPipeHandleState`, so that each read
+  returns exactly one message.
+- Name: `VMI/SocketPath` as above, which must start with `\\.\pipe\`. Default
+  `\\.\pipe\VBoxVMI-<VM UUID>`.
+- Only the user running the VM process has access: the pipe's access control
+  list names no one else, and remote clients are rejected. The server also
+  compares the user that opened the pipe with its own, which the client must
+  allow: `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` in `CreateFile`'s
+  flags. A client that does not is refused like one of another user.
+- The pipe's owner is that user as well. A client should check this before
+  talking: any process can create a pipe with this name while the VM is off.
+- `ERROR_FILE_NOT_FOUND`: no VM serves the pipe. `ERROR_PIPE_BUSY`: the server is
+  just taking another connection, wait with `WaitNamedPipe` and retry.
+- `ERROR_BROKEN_PIPE` is the end of the connection. Messages sent before it,
+  such as an error greeting, can still be read.
 
 ## Messages
 
@@ -684,7 +710,7 @@ as before; disconnect the client first.
 
 ## Disconnecting
 
-Either side may close the socket at any time. The server then accepts the next
+Either side may close the connection at any time. The server then accepts the next
 client.
 
 ## Changes

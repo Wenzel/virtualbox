@@ -28,10 +28,11 @@
 /** @page pg_vmi    VMI - VBoxVMI Server
  *
  * Serves the VBoxVMI protocol to one introspection client at a time over a
- * per-VM endpoint, a Unix domain socket (VMIR3Transport-linux.cpp).  It is off
- * unless the VM config has VMI/Enabled (extradata VBoxInternal/VMI/Enabled),
- * and is started at VM creation like the TCP debugger console.  One thread,
- * owned by this module, accepts connections and serves the connected client.
+ * per-VM endpoint, a Unix domain socket (VMIR3Transport-linux.cpp) or a named
+ * pipe (VMIR3Transport-win.cpp).  It is off unless the VM config has VMI/Enabled
+ * (extradata VBoxInternal/VMI/Enabled), and is started at VM creation like the
+ * TCP debugger console.  One thread, owned by this module, accepts connections
+ * and serves the connected client.
  *
  * See doc/technical/VBoxVMI-protocol.md and doc/technical/VBoxVMI-design.md.
  */
@@ -2974,7 +2975,7 @@ VMMR3_INT_DECL(int) VMIR3Create(PUVM pUVM, void **ppvVmi)
     pThis->hMtxEvents   = NIL_RTSEMFASTMUTEX;
     pThis->hEvtHeld     = NIL_RTSEMEVENT;
 
-    /* Main sets the default, <VBox user home>/vmi/<VM UUID>.sock. */
+    /* Main sets the default, <VBox user home>/vmi/<VM UUID>.sock or \\.\pipe\VBoxVMI-<VM UUID>. */
     rc = CFGMR3QueryStringAlloc(pCfg, "SocketPath", &pThis->pszPath);
     if (RT_FAILURE(rc))
         rc = VM_SET_ERROR_U(pUVM, rc, "Configuration error: Failed querying \"VMI/SocketPath\"");

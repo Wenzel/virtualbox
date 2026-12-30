@@ -6,7 +6,7 @@
 A VirtualBox fork with a virtual machine introspection (VMI) API: read, trap and hide, with no agent in the guest.
 
 [![Protocol](https://img.shields.io/badge/VBoxVMI_protocol-v12-6f42c1)](doc/technical/VBoxVMI-protocol.md)
-[![Host](https://img.shields.io/badge/host-Linux-fcc624?logo=linux&logoColor=black)](#requirements-and-limits)
+[![Host](https://img.shields.io/badge/host-Linux_%7C_Windows-fcc624?logo=linux&logoColor=black)](#requirements-and-limits)
 [![CPU](https://img.shields.io/badge/CPU-Intel_VT--x-0071c5)](#requirements-and-limits)
 [![Status](https://img.shields.io/badge/status-experimental-orange)](#requirements-and-limits)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](COPYING)
@@ -24,7 +24,7 @@ A VirtualBox fork with a virtual machine introspection (VMI) API: read, trap and
 
 This fork adds two ways to inspect and control a VM from another process on the host:
 
-- **VBoxVMI**: an introspection server inside the VM process. Tools connect over a Unix socket to read and change guest state, and to stop a vCPU when something interesting happens.
+- **VBoxVMI**: an introspection server inside the VM process. Tools connect over a Unix socket (a named pipe on Windows) to read and change guest state, and to stop a vCPU when something interesting happens.
 - **`IMachineDebugger`, completed**: the memory and register-write methods that upstream VirtualBox declares but does not implement.
 
 You normally use them through [libmicrovmi](https://github.com/Wenzel/libmicrovmi), [LibVMI](https://github.com/Wenzel/libvmi/tree/libmicrovmi) or [DRAKVUF](https://github.com/Wenzel/drakvuf), which has been run on Linux and Windows 11 guests.
@@ -56,7 +56,7 @@ flowchart TD
         S["VBoxVMI server"] --> V["VirtualBox VMM"]
         I["IMachineDebugger API"] --> V
     end
-    RV -- "Unix socket, one per VM" --> S
+    RV -- "Unix socket or named pipe, one per VM" --> S
     RA -- "VirtualBox C API" --> I
     V --> G["Guest VM"]
 ```
@@ -71,7 +71,7 @@ flowchart TD
 
 | | |
 |---|---|
-| **Host OS** | Linux only. Windows hosts are tracked in [libmicrovmi#367](https://github.com/Wenzel/libmicrovmi/issues/367) |
+| **Host OS** | Linux. Windows (x86-64) support is new and has no packages yet, see [libmicrovmi#367](https://github.com/Wenzel/libmicrovmi/issues/367) |
 | **CPU** | Intel VT-x with nested paging. On AMD-V and NEM, every event except int3 is refused, and so are memory views ([drakvuf#17](https://github.com/Wenzel/drakvuf/issues/17)) |
 | **Base version** | VirtualBox development tree, 7.2.97 |
 | **Access** | One client per VM, running as the same user as the VM |
@@ -111,7 +111,7 @@ cd ..
 
 | Optional key | Meaning |
 |---|---|
-| `VBoxInternal/VMI/SocketPath` | Absolute socket path. Default: `<VirtualBox user home>/vmi/<VM UUID>.sock` |
+| `VBoxInternal/VMI/SocketPath` | Absolute socket path. Default: `<VirtualBox user home>/vmi/<VM UUID>.sock`. On Windows a pipe name, default: `\\.\pipe\VBoxVMI-<VM UUID>` |
 | `VBoxInternal/VMI/HiddenPages` | Number of hidden pages to reserve. Default: 0. Changing it invalidates existing saved states and snapshots |
 
 **4. Connect** with a [libmicrovmi](https://github.com/Wenzel/libmicrovmi/tree/dev) example:

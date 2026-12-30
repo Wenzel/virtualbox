@@ -52,7 +52,7 @@
  *  means to wake the server thread. */
 typedef struct VMIR3TRANSPORT *PVMIR3TRANSPORT;
 
-/** A connection to a client: a socket or a pointer to host specific data. */
+/** A connection to a client: a socket (Linux) or a pointer to a pipe instance (Windows). */
 typedef intptr_t VMIR3CONN;
 /** Pointer to a connection. */
 typedef VMIR3CONN *PVMIR3CONN;
