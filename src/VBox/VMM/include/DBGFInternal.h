@@ -1299,7 +1299,10 @@ typedef struct DBGFCPU
     bool                    fVmiDebugHit;
     /** The pending VINF_EM_DBG_BREAKPOINT is VBoxVMI's, not a DBGF breakpoint's. */
     bool                    fVmiBpHit;
-    /** Raw stepping is VBoxVMI's: VINF_EM_DBG_STEPPED goes to VMIR3, not DBGF. */
+    /** VBoxVMI stepped this vCPU since a debugger last attached: VINF_EM_DBG_STEPPED
+     *  goes to VMIR3 or is dropped, but never to DBGF, which would power the vCPU off
+     *  without a debugger.  Only DBGFR3Attach clears it, as a step can still complete
+     *  after stepping stopped or the client disconnected. */
     bool                    fVmiStepped;
     /** One-shot VBoxVMI step pending on this vCPU; suppress its completion event. */
     bool                    fVmiFastStep;

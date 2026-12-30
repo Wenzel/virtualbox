@@ -982,13 +982,11 @@ static VBOXSTRICTRC emR3Debug(PVM pVM, PVMCPU pVCpu, VBOXSTRICTRC rc)
                 }
                 if (pVCpu->dbgf.s.fVmiStepped)
                 {
-                    if (pVCpu->dbgf.s.fVmiSingleStep)
-                        rc = VMIR3DebugEvent(pVM, pVCpu, VMI_INTERCEPT_SINGLESTEP);
-                    else
-                    {
-                        pVCpu->dbgf.s.fVmiStepped = false;
-                        rc = VINF_EM_RESCHEDULE; /* A step completed just as CLEAR took effect. */
-                    }
+                    /* A step can complete after CLEAR or the disconnect took effect, even twice: the
+                       monitor trap flag stays armed when the step ended without its VM-exit. */
+                    rc = pVCpu->dbgf.s.fVmiSingleStep
+                       ? VMIR3DebugEvent(pVM, pVCpu, VMI_INTERCEPT_SINGLESTEP)
+                       : VINF_EM_RESCHEDULE;
                 }
                 else
 #endif
@@ -1514,6 +1512,43 @@ static int emR3SvmNstGstVirtIntrIntercept(PVMCPU pVCpu)
 #endif /* VBOX_VMM_TARGET_X86 */
 
 /**
+ * Drops a VBoxVMI event EM has not handled yet when the VM was hard reset.
+ *
+ * VMIR3Reset ended the session, but the event's status outranks VINF_EM_RESET:
+ * EM would reschedule an application processor instead of having it wait for SIPI.
+ *
+ * @returns true if the event was dropped and @a rcNew applies.
+ * @param   pVCpu   The cross context virtual CPU structure of the calling EMT.
+ * @param   rc      The pending status.
+ * @param   rcNew   The forced action's status.
+ */
+DECLINLINE(bool) emR3DropVmiEventAtReset(PVMCPU pVCpu, int rc, int rcNew)
+{
+#if defined(VBOX_WITH_VMI) && defined(VBOX_VMM_TARGET_X86)
+    if (rcNew != VINF_EM_RESET)
+        return false;
+    if (rc == VINF_EM_DBG_STEPPED)
+        return pVCpu->dbgf.s.fVmiStepped;
+    if (   rc == VINF_EM_DBG_BREAKPOINT
+        && (   pVCpu->dbgf.s.fVmiBpHit
+            || pVCpu->dbgf.s.fVmiDebugHit
+            || pVCpu->hm.s.Vmi.uHitKind
+            || pVCpu->pgm.s.Vmi.fHitAccess))
+    {
+        pVCpu->dbgf.s.fVmiBpHit      = false;
+        pVCpu->dbgf.s.fVmiDebugHit   = false;
+        pVCpu->hm.s.Vmi.uHitKind     = 0;
+        pVCpu->pgm.s.Vmi.fHitAccess  = 0;
+        return true;
+    }
+#else
+    RT_NOREF(pVCpu, rc, rcNew);
+#endif
+    return false;
+}
+
+
+/**
  * Executes all pending forced actions.
  *
  * Forced actions can cause execution delays and execution
@@ -1544,7 +1579,7 @@ int emR3ForcedActions(PVM pVM, PVMCPU pVCpu, int rc)
             AssertMsg(rc2 <= 0 || (rc2 >= VINF_EM_FIRST && rc2 <= VINF_EM_LAST), ("Invalid FF return code: %Rra\n", rc2)); \
             if (rc2 == VINF_SUCCESS || rc < VINF_SUCCESS) \
                 break; \
-            if (!rc || rc2 < rc) \
+            if (!rc || rc2 < rc || emR3DropVmiEventAtReset(pVCpu, rc, rc2)) \
                 rc = rc2; \
         } while (0)
     VBOXVMM_EM_FF_ALL(pVCpu, pVM->fGlobalForcedActions, pVCpu->fLocalForcedActions, rc);

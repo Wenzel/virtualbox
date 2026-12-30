@@ -553,6 +553,13 @@ close, or VM termination. It calls `vmiR3CleanupSession` exactly once before
 discarding the session state; that function removes intercepts, stops stepping,
 releases Parked vCPUs without reinjection, then handles pause ownership.
 
+A vCPU can have left the guest for a step or an intercept just before its EMT
+runs that cleanup, and EM handles the VM-exit's status after it. Nothing may
+wait for the client then: EM drops the step (`fVmiStepped` stays set until a
+debugger attaches), and `VMIR3DebugEvent` lets the instruction re-execute when
+its intercept is no longer set. At a hard reset EM drops the event for
+`VINF_EM_RESET`, so that an application processor waits for its SIPI.
+
 If the session may still own its pause, cleanup calls `VMR3ResumeIf`
 synchronously. That function gathers every EMT in the same serialized
 rendezvous used by `VMR3Resume`; on the first EMT, immediately before changing
