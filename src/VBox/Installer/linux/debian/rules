@@ -380,7 +380,13 @@ binary: build $(if $(NOMODS),,$(bldbase)/modules-stamp)
 	# It is expected that dh_gencontrol shows a warning "substitution variable ${python:Versions}
 	# used, but is not defined" because of this.
 	LD_LIBRARY_PATH=$(prefix)/usr/lib/virtualbox:$$LD_LIBRARY_PATH dh_shlibdeps --exclude=VBoxPython
+	# Headless packages have no 3D support (OpenGL, or Vulkan through DXVK), and linux-image
+	# makes apt pick any kernel package where none is installed, like in containers.
 	dh_gencontrol -- \
+	  -Vvulkan=$(if $(HEADLESS),,libvulkan1) \
+	  -Vopengl=$(if $(HEADLESS),,libgl1) \
+	  -Vkernel=$(if $(HEADLESS),,linux-image) \
+	  -Vpdfviewer=$(if $(WITHOUTDOCS),,pdf-viewer) \
 	  -Valsa=$(if $(HEADLESS),,libasound2) \
 	  -Vpulse=$(if $(HEADLESS),,libpulse0) \
 	  -Vsdlttf=$(if $(HEADLESS),,libsdl-ttf2.0-0)
