@@ -4496,6 +4496,13 @@ static void pgmPoolTracDerefGCPhys(PPGMPOOL pPool, PPGMPOOLPAGE pPage, RTHCPHYS 
             return;
         }
 
+        /* A VBoxVMI Memory view's Remap maps another guest page here. */
+        if (pPage->bVmiView != 0)
+        {
+            pgmPoolTracDerefGCPhysHint(pPool, pPage, HCPhys, GCPhys, iPte);
+            return;
+        }
+
         AssertFatalMsgFailed(("HCPhys=%RHp GCPhys=%RGp; found page has HCPhys=%RHp iPte=%u fIsNested=%RTbool\n",
                               HCPhys, GCPhys, PGM_PAGE_GET_HCPHYS(pPhysPage), iPte, PGMPOOL_PAGE_IS_NESTED(pPage)));
     }

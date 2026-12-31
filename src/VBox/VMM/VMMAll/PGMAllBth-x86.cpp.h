@@ -1740,10 +1740,13 @@ DECLINLINE(void) PGM_BTH_NAME(SyncPageWorkerTrackDeref)(PVMCPUCC pVCpu, PPGMPOOL
      * For non-paged guest tables, EPT and nested tables we can figure out the
      * physical page corresponding to the entry and dereference it.
      * (This ASSUMES that shadow PTs won't be used ever be used out of place.)
+     * Not in a VBoxVMI Memory view, where a Remap may map another page.
      */
-    if (   pShwPage->enmKind == PGMPOOLKIND_EPT_PT_FOR_PHYS
-        || pShwPage->enmKind == PGMPOOLKIND_PAE_PT_FOR_PHYS
-        || pShwPage->enmKind == PGMPOOLKIND_32BIT_PT_FOR_PHYS)
+    if (pShwPage->bVmiView != 0)
+    { /* The search below finds the page. */ }
+    else if (   pShwPage->enmKind == PGMPOOLKIND_EPT_PT_FOR_PHYS
+             || pShwPage->enmKind == PGMPOOLKIND_PAE_PT_FOR_PHYS
+             || pShwPage->enmKind == PGMPOOLKIND_32BIT_PT_FOR_PHYS)
     {
         RTGCPHYS GCPhysNestedEntry = pShwPage->GCPhys + ((uint32_t)iPte << X86_PAGE_SHIFT);
         if (!pShwPage->fA20Enabled)
