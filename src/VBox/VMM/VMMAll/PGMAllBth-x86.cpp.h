@@ -2008,7 +2008,11 @@ static void PGM_BTH_NAME(SyncPageWorker)(PVMCPUCC pVCpu, PSHWPTE pPteDst, RTGCPH
                      )
                )
             {
+#  if PGM_SHW_TYPE == PGM_TYPE_EPT
+                rc = pgmPhysPageMakeWritable(pVM, pPage, GCPhysMapped);
+#  else
                 rc = pgmPhysPageMakeWritable(pVM, pPage, GCPhysPage);
+#  endif
                 AssertRC(rc);
             }
 # endif
@@ -2718,7 +2722,7 @@ static void PGM_BTH_NAME(NestedSyncPageWorker)(PVMCPUCC pVCpu, PSHWPTE pPte, RTG
               )
            )
         {
-            rc = pgmPhysPageMakeWritable(pVCpu->CTX_SUFF(pVM), pPage, GCPhysPage);
+            rc = pgmPhysPageMakeWritable(pVM, pPage, GCPhysMapped);
             AssertRC(rc);
             Log7Func(("made writable (%R[pgmpage]) at %RGp\n", pPage, GCPhysPage));
         }
