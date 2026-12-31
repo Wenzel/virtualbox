@@ -1186,9 +1186,13 @@ VMMR3_INT_DECL(int) VMR3WaitHalted(PVM pVM, PVMCPU pVCpu, uint32_t fFlags)
 #ifdef VBOX_VMM_TARGET_ARMV8
     const uint64_t fMaskIrqs = ((fFlags & VMWAITHALTED_F_IGNORE_IRQS) ? VMCPU_FF_INTERRUPT_IRQ : 0)
                                    | ((fFlags & VMWAITHALTED_F_IGNORE_FIQS) ? VMCPU_FF_INTERRUPT_FIQ : 0);
-    const uint64_t fMask     = VMCPU_FF_EXTERNAL_HALTED_MASK & ~fMaskIrqs;
+    const uint64_t fMask     = fFlags & VMWAITHALTED_F_PARKED
+        ? VMCPU_FF_EXTERNAL_SUSPENDED_MASK | VMCPU_FF_TIMER
+        : VMCPU_FF_EXTERNAL_HALTED_MASK & ~fMaskIrqs;
 #else
-    const uint64_t fMask     = !(fFlags & VMWAITHALTED_F_IGNORE_IRQS)
+    const uint64_t fMask     = fFlags & VMWAITHALTED_F_PARKED
+        ? VMCPU_FF_EXTERNAL_SUSPENDED_MASK | VMCPU_FF_TIMER
+        : !(fFlags & VMWAITHALTED_F_IGNORE_IRQS)
         ? VMCPU_FF_EXTERNAL_HALTED_MASK
         : VMCPU_FF_EXTERNAL_HALTED_MASK & ~(VMCPU_FF_UPDATE_APIC | VMCPU_FF_INTERRUPT_APIC | VMCPU_FF_INTERRUPT_PIC);
 #endif

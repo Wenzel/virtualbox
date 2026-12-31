@@ -495,6 +495,9 @@ VMMR3DECL(int)              VMR3NotifyCpuDeviceReady(PVM pVM, VMCPUID idCpu);
  * @{ */
 /** Flag whether to ignore interrupts. */
 #define VMWAITHALTED_F_IGNORE_IRQS  RT_BIT_32(0)
+/** The vCPU isn't halted but parked by VBoxVMI: return for requests, debugging
+ *  and timers only, not for what wakes up a guest CPU. */
+#define VMWAITHALTED_F_PARKED       RT_BIT_32(2)
 #if defined(VBOX_VMM_TARGET_ARMV8)
 /** Flag whether to ignore fast interrupts. */
 # define VMWAITHALTED_F_IGNORE_FIQS RT_BIT_32(1)

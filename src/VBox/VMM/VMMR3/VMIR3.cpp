@@ -50,11 +50,15 @@
 #include <VBox/vmm/hm.h>
 #include <VBox/vmm/iem.h>
 #include <VBox/vmm/mm.h>
+#include <VBox/vmm/pdmapi.h>
+#include <VBox/vmm/pdmqueue.h>
 #include <VBox/vmm/pgm.h>
+#include <VBox/vmm/tm.h>
 #include <VBox/vmm/vmm.h>
 #include "PGMInternal.h"
 #include "DBGFInternal.h"
 #include "HMInternal.h"
+#include "TMInternal.h"
 #include "VMInternal.h"
 #include "VMIInternal.h"
 #include <VBox/vmm/vm.h>
@@ -282,6 +286,25 @@ static DECLCALLBACK(int) vmiR3ResumeCheckOnEmt(PUVM pUVM, void *pvUser)
 }
 
 /**
+ * Whether the calling EMT must run the VM's timers while its vCPU is parked.
+ *
+ * TM runs the timers of the whole VM on one EMT.  The other vCPUs go on while
+ * that one is parked: without timers they would lose their timer interrupts and
+ * a halted one would never wake up.  Not while the client's pause holds every
+ * vCPU, nor while the VM is suspended and its clocks are stopped.
+ */
+static bool vmiR3IsRunningTimers(PVM pVM, PVMCPU pVCpu)
+{
+    PVMIR3 const pThis = (PVMIR3)pVM->pUVM->vm.s.pvVMI;
+    return pVCpu->idCpu == pVM->tm.s.idTimerCpu
+        && pVM->cCpus > 1
+        && VMR3GetState(pVM) == VMSTATE_RUNNING
+        && pThis
+        && !ASMAtomicReadBool(&pThis->fHold);
+}
+
+
+/**
  * Serves the calling EMT's requests and VM-wide rendezvous once, or waits for
  * one, while the EMT stays out of guest code: parked at its event or held by
  * the client's pause.
@@ -304,6 +327,17 @@ static int vmiR3ServeEmt(PVM pVM, PVMCPU pVCpu)
     }
     else if (VMR3GetState(pVM) >= VMSTATE_POWERING_OFF)
         rc = VINF_EM_OFF;
+    else if (vmiR3IsRunningTimers(pVM, pVCpu))
+    {
+        if (VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_TIMER))
+            TMR3TimerQueuesDo(pVM);
+        /* These would end the wait at once, and what the timers' devices do may need them. */
+        if (VM_FF_IS_SET(pVM, VM_FF_PDM_QUEUES))
+            PDMR3QueueFlushAll(pVM);
+        if (VM_FF_IS_SET(pVM, VM_FF_PDM_DMA))
+            PDMR3DmaRun(pVM);
+        rc = VMR3WaitHalted(pVM, pVCpu, VMWAITHALTED_F_PARKED);
+    }
     else
         rc = VMR3WaitU(pVCpu->pUVCpu);
     if (   rc == VINF_EM_RESET

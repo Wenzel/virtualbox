@@ -291,6 +291,12 @@ Windows uses overlapped I/O and waits for events:
 
 ## Breakpoints, steps and parked vCPUs
 
+TM runs the timers of the whole VM on one EMT, the last vCPU's. When that vCPU is
+parked on a VM with several vCPUs, its EMT keeps running them (`vmiR3ServeEmt`
+waits with `VMR3WaitHalted`). Without them the other vCPUs lose their timer
+interrupts, and one that halts never wakes up. The timers don't run while the
+client's pause holds the VM or while the VM is suspended.
+
 The per-vCPU breakpoint intercept and single-step ownership flags live in
 the shared DBGFCPU, accessible from ring-0; the two VM-wide intercept counts
 share the read-only DBGF mirror used by HM and IEM. A vCPU's SET/CLEAR
