@@ -337,7 +337,9 @@ ifdef VBOX_WITH_NATIVE_NEM
 endif
 
 ifdef VBOX_WITH_VMI
- VBoxVMM_SOURCES += VMMR3/VMIR3.cpp
+ VBoxVMM_SOURCES += \
+ 	VMMR3/VMIR3.cpp \
+ 	VMMR3/VMIR3Transport-$(KBUILD_TARGET).cpp
 endif
 
 VBoxVMM_LIBS = \
@@ -601,7 +603,9 @@ ifdef VBOX_WITH_VIRT_ARMV8
   VBoxVMMArm_SOURCES += VMMAll/IEMAllStub.cpp
  endif
  ifdef VBOX_WITH_VMI
-  VBoxVMMArm_SOURCES += VMMR3/VMIR3.cpp
+  VBoxVMMArm_SOURCES += \
+  	VMMR3/VMIR3.cpp \
+  	VMMR3/VMIR3Transport-$(KBUILD_TARGET).cpp
  endif
 
  VBoxVMMArm_SOURCES.amd64 += \

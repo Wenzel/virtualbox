@@ -10,11 +10,14 @@ how the server is built and why. The wire protocol is in `VBoxVMI-protocol.md`.
   has `VBOX_WITH_VMI`. It belongs in the VMM because the commands need
   VMM-internal APIs (PGM physical access, the CPU context on the EMT), which
   neither Main nor the VMM function table expose.
-- `VBOX_WITH_VMI` is set for Linux hosts in `Config.kmk` on this branch. It is
+- `VMIR3Transport-linux.cpp` and `VMIR3Transport-win.cpp` next to it carry the
+  messages, behind the interface in `src/VBox/VMM/include/VMIInternal.h`.
+  Everything else is shared by all hosts.
+- `VBOX_WITH_VMI` is set for Linux and Windows/amd64 hosts in `Config.kmk` on this branch. It is
   a fork-only branch whose purpose is VBoxVMI, and the server is still off for
   every VM unless that VM's config enables it, so building it by default costs
-  nothing at runtime and avoids a special build configuration. The
-  implementation is Linux only (`SOCK_SEQPACKET` with `SO_PEERCRED`).
+  nothing at runtime and avoids a special build configuration. Other hosts
+  need a transport first.
 - `include/VBox/vmm/vmi.h` holds the wire structures and the entry points.
 
 ## Lifetime and configuration
@@ -25,7 +28,7 @@ how the server is built and why. The wire protocol is in `VBoxVMI-protocol.md`.
   state changes to Destroying and before the destroy request goes to the
   EMTs. The VM is already off, but the EMTs still serve requests, so a server
   thread waiting for an EMT (registers, pause/resume) gets its answer. The
-  server thread is woken and its client socket is shut down; it performs the
+  server thread is woken and its client connection is shut down; it performs the
   normal session cleanup and exits before the resume-count state callback is
   deregistered and its instance is freed. If its bounded wait expires, both
   the instance and callback are left in place rather than risking a callback
@@ -37,36 +40,57 @@ how the server is built and why. The wire protocol is in `VBoxVMI-protocol.md`.
 - CFGM node `VMI`, set through extradata `VBoxInternal/VMI/...`:
   - `Enabled` (bool, default false). Off unless enabled per VM.
   - `SocketPath` (string). Main (`Console::i_configGuestDbg`) inserts the
-    default `<VirtualBox user home>/vmi/<machine UUID>.sock`; extradata overrides it.
+    default `<VirtualBox user home>/vmi/<machine UUID>.sock`, on Windows
+    `\\.\pipe\VBoxVMI-<machine UUID>`; extradata overrides it.
   - Unknown values under `VMI` fail VM start, so that a typo such as
     `VBoxInternal/VMI/Enable` is not silently ignored.
-- If VBoxVMI is enabled but the socket cannot be created, the VM fails to start
-  with an error naming the path: the user asked for it explicitly. The path
-  must be absolute; its directory is created with mode 0700 if missing.
-- A socket already at the path is probed with `connect`: only
+- If VBoxVMI is enabled but the socket or pipe cannot be created, the VM fails
+  to start with an error naming the path: the user asked for it explicitly.
+- Linux: the path must be absolute; its directory is created with mode 0700 if
+  missing.
+- Linux: a socket already at the path is probed with `connect`: only
   `ECONNREFUSED` (nobody listening, e.g. left by a crashed VM process) makes
   it stale, and it is replaced. A live socket (another VM with the same path)
   or any other file is an error, and is left alone.
-- The socket is removed when the VM is destroyed, only if we bound it and the
-  file at the path still has the device and inode recorded after `bind`.
+- Linux: the socket is removed when the VM is destroyed, only if we bound it and
+  the file at the path still has the device and inode recorded after `bind`.
+- Windows: a pipe name that is already in use is an error
+  (`FILE_FLAG_FIRST_PIPE_INSTANCE`). There is nothing to clean up, the name goes
+  away with the last handle, also when the VM process crashes.
 
 ## Threading
 
-One server thread (`VMI`) owned by the module polls a wakeup pipe, the
-listening socket and the connected client. EMTs append events to a
+One server thread (`VMI`) owned by the module waits for a wakeup, a connecting
+client and the connected one. EMTs append events to a
 mutex-protected ring (one outstanding event per vCPU) and wake that thread;
-only the server thread writes the socket, draining events in occurrence
-order. Termination sets a separate flag, writes to the same nonblocking
-pipe, shuts the client socket down (unblocking a send or receive) and waits
-for the thread. The wait is bounded (15 s); if it does not stop, its
+only the server thread sends to the client, draining events in occurrence
+order. Termination sets a separate flag, wakes the thread the same way, shuts
+the client connection down (unblocking a send or receive) and waits for the
+thread. The wait is bounded (15 s); if it does not stop, its
 instance is abandoned rather than hanging VM teardown.
 
-- Every send to a client has a 5 s timeout (`SO_SNDTIMEO`): a client that
-  stops reading its replies is dropped instead of blocking the server.
-- If `accept` fails for lack of file descriptors or memory, the pending
-  connection would wake `poll` again at once, so the server stops polling the
-  listening socket for 1 s. Accept errors are logged at most 32 times.
-- System calls interrupted by signals (`EINTR`) are retried.
+- Every send to a client has a 5 s timeout: a client that stops reading its
+  replies is dropped instead of blocking the server.
+- If accepting fails for lack of resources (descriptors, memory, handles), the
+  pending connection would end the wait again at once, so the server stops
+  accepting for 1 s. Accept errors are logged at most 32 times.
+
+Linux polls a nonblocking wakeup pipe, the listening socket and the client's
+socket. Sends are bounded with `SO_SNDTIMEO`, and system calls interrupted by
+signals (`EINTR`) are retried.
+
+Windows uses overlapped I/O and waits for events:
+
+- One pipe instance always waits in `ConnectNamedPipe`. When a client connects,
+  the next instance is created before anything else, so the name is never free
+  for another process, and a second client gets its busy greeting. If that
+  fails, the client stays pending until the back-off ends, as on Linux.
+- A `ReadFile` is pending whenever the server waits. It gives the next request,
+  and is what notices that a client is gone, also while vCPUs are parked.
+- A send that the pipe's buffer (256 KiB) cannot take waits for 5 s or for
+  termination and is then cancelled with `CancelIoEx`.
+- Connections are closed with `CloseHandle` only. `DisconnectNamedPipe` would
+  discard what the client has not read yet, such as an error greeting.
 
 
 ## Physical memory reads
@@ -266,6 +290,12 @@ instance is abandoned rather than hanging VM teardown.
   shadow, ...) in the upper bits, which reads hide and writes keep.
 
 ## Breakpoints, steps and parked vCPUs
+
+TM runs the timers of the whole VM on one EMT, the last vCPU's. When that vCPU is
+parked on a VM with several vCPUs, its EMT keeps running them (`vmiR3ServeEmt`
+waits with `VMR3WaitHalted`). Without them the other vCPUs lose their timer
+interrupts, and one that halts never wakes up. The timers don't run while the
+client's pause holds the VM or while the VM is suspended.
 
 The per-vCPU breakpoint intercept and single-step ownership flags live in
 the shared DBGFCPU, accessible from ring-0; the two VM-wide intercept counts
@@ -523,6 +553,14 @@ physical reads) keep seeing the original byte.
 
 ## Security
 
+- Only the user running the VM can connect, and the server checks each client's
+  user again. The details depend on the host, see below.
+- Anyone who can set `VBoxInternal/*` extradata for a VM can already enable
+  the debugger console and write guest memory, so the extradata switch is a
+  convenience, not a security boundary.
+
+Linux:
+
 - The socket file is 0600 from its creation: Linux creates it with the mode
   of the socket inode (minus the umask), which `fchmod` sets before `bind`.
   There is no chmod by path. The mode is checked after `bind`.
@@ -534,9 +572,18 @@ physical reads) keep seeing the original byte.
 - The server checks the peer's uid with `SO_PEERCRED` and refuses any uid but
   the VM process' effective uid, root included. Root can still introspect the
   VM by other means; refusing it keeps the rule simple.
-- Anyone who can set `VBoxInternal/*` extradata for a VM can already enable
-  the debugger console and write guest memory, so the extradata switch is a
-  convenience, not a security boundary.
+
+Windows:
+
+- The pipe's protected DACL grants access to the VM process' user only, not to
+  administrators or SYSTEM, and `PIPE_REJECT_REMOTE_CLIENTS` keeps the network
+  out.
+- The owner is set to that user explicitly. An elevated process would create
+  the pipe for the Administrators group, and clients check the owner to
+  recognise a pipe another user created under the VM's name.
+- The server gets the client's user by impersonating it rather than from its
+  PID, which can be reused. Identification level is enough and the server never
+  acts as the client.
 
 ## One client at a time
 
@@ -548,7 +595,7 @@ state (pause ownership and intercepts).
 ## Disconnect
 
 `vmiR3Disconnect` ends every accepted client session, whether because of EOF,
-a socket or send-timeout error, a malformed request, failed handshake, normal
+a connection or send-timeout error, a malformed request, failed handshake, normal
 close, or VM termination. It calls `vmiR3CleanupSession` exactly once before
 discarding the session state; that function removes intercepts, stops stepping,
 releases Parked vCPUs without reinjection, then handles pause ownership.
@@ -612,13 +659,13 @@ refuses the session.
   hot-plug in the VMM would not help: Main notifies the guest before calling
   `VMR3HotUnplugCpu` and ignores `VMR3HotPlugCpu`'s status.
 
-## Why a Unix socket and not shared memory
+## Why a socket or pipe and not shared memory
 
-The predecessor (icebox's FDP) used shared memory. A socket gives connection
+The predecessor (icebox's FDP) used shared memory. A socket or pipe gives connection
 lifetime for free (the server sees a crashed client as EOF and can clean up),
-access control by file mode and peer credentials, and one ordered channel for
+access control by the system and peer credentials, and one ordered channel for
 replies and asynchronous events. Batched requests amortise the per-message
-cost; a shared-memory data path can be added over the socket later if
+cost; a shared-memory data path can be added over the connection later if
 profiling shows the need.
 
 ## Why SOCK_SEQPACKET
@@ -626,3 +673,9 @@ profiling shows the need.
 Messages keep their boundaries, so there is no stream framing or partial-read
 handling on either side, and the connection semantics (EOF on close) are those
 of a stream socket.
+
+## Why a named pipe on Windows
+
+Windows' `AF_UNIX` has stream sockets only and no peer credentials. A message
+mode pipe keeps message boundaries, so the protocol needs no framing there
+either, and has a security descriptor and a way to identify the client.

@@ -5027,11 +5027,15 @@ int Console::i_configGuestDbg(ComPtr<IVirtualBox> pVBox, ComPtr<IMachine> pMachi
     InsertConfigString(pDbgc, "GlobalInitScript", strFile);
 
 #ifdef VBOX_WITH_VMI
-    /* VBoxVMI server: default socket path, VBoxInternal/VMI/SocketPath overrides it. */
+    /* VBoxVMI server: default socket path or pipe name, VBoxInternal/VMI/SocketPath overrides it. */
     PCFGMNODE pVmi;
     InsertConfigNode(pRoot, "VMI", &pVmi);
     hrc = pMachine->COMGETTER(Id)(bstr.asOutParam());                                H();
+# ifdef RT_OS_WINDOWS
+    strFile.printf("\\\\.\\pipe\\VBoxVMI-%ls", bstr.raw());
+# else
     strFile.printf("%svmi/%ls.sock", strVBoxHome.c_str(), bstr.raw());
+# endif
     InsertConfigString(pVmi, "SocketPath", strFile);
 #endif
 

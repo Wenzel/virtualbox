@@ -3710,6 +3710,10 @@ int pgmPoolTrackUpdateGCPhys(PVMCC pVM, RTGCPHYS GCPhysPage, PPGMPAGE pPhysPage,
             /* Update the base as that *only* that one has a reference and there's only one PDE to clear. */
             rc = pgmPoolTrackUpdateGCPhys(pVM, GCPhysBase, pLargePage, fFlushPTEs, pfFlushTLBs);
 
+            /* VBoxVMI Memory views map the page with 4K entries of their own. */
+            if (rc == VINF_SUCCESS && pLargePage != pPhysPage)
+                rc = pgmPoolTrackUpdateGCPhys(pVM, GCPhysPage, pPhysPage, fFlushPTEs, pfFlushTLBs);
+
             *pfFlushTLBs = true;
             PGM_UNLOCK(pVM);
             return rc;
@@ -4493,6 +4497,13 @@ static void pgmPoolTracDerefGCPhys(PPGMPOOL pPool, PPGMPOOLPAGE pPage, RTHCPHYS 
             pPage->cPresent--;
             pPool->cPresent--;
             pgmTrackDerefGCPhys(pPool, pPage, pPhysPage, iPte);
+            return;
+        }
+
+        /* A VBoxVMI Memory view's Remap maps another guest page here. */
+        if (pPage->bVmiView != 0)
+        {
+            pgmPoolTracDerefGCPhysHint(pPool, pPage, HCPhys, GCPhys, iPte);
             return;
         }
 

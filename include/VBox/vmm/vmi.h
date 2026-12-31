@@ -50,7 +50,8 @@ RT_C_DECLS_BEGIN
  * @ingroup grp_vmm
  *
  * All integers on the wire are little endian.  Every message is one
- * SOCK_SEQPACKET record: a VMIMSGHDR followed by the type specific body.
+ * SOCK_SEQPACKET record (Linux) or named pipe message (Windows): a VMIMSGHDR
+ * followed by the type specific body.
  * @{
  */
 
